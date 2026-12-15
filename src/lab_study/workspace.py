@@ -1,46 +1,44 @@
-# 文件用途：提供只读 MCP 项目资料搜索、读取和证据长度限制。
-"""Expose a small, read-only view of this project's teaching materials over MCP."""
+"""仓库文件的安全边界：只读仓库里该读的文件，绝不越界。
+
+MCP 工具收到的路径都来自模型，可能是编造的、带 `..` 的，或者指向密钥文件。
+本模块是所有读文件操作的唯一入口，负责三件事：
+
+1. `safe_repo_path`：把“仓库内相对路径”变成真实文件路径，越界、密钥、二进制文件一律拒绝。
+2. `iter_repo_files`：列出仓库里值得读的源码和文档，跳过虚拟环境、缓存、构建产物和被
+   `.gitignore` 忽略的目录。
+3. `read_repo_text` / `read_snippet`：经过安全检查后读文件全文或一段行号窗口。
+
+另有 `resolve_repo_root`：从任意目录往上找到 git 仓库根目录。
+
+来源：旧版 `project_docs.py`。新旧名字对照：
+
+| 新名字 | 旧名字 |
+|---|---|
+| `checked_root` | `_fixed_workspace_root` |
+| `safe_repo_path` | `_safe_workspace_doc_path` |
+| `iter_repo_files` | `_workspace_files` |
+| `read_repo_text` | `_read_workspace_text` |
+| `read_snippet` | `read_workspace_snippet` |
+| `query_terms` | `_workspace_terms` |
+| `resolve_repo_root` | （新增） |
+
+旧版里的 FastMCP 搜索/读取工具、`ALLOWED_DOCS` 白名单和证据预算只服务旧问答，没有迁移。
+"""
 
 from __future__ import annotations
 
-import re
 import os
+import re
 from collections import deque
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable
+from typing import Iterator
 
-from fastmcp import FastMCP
-
-PROJECT_ROOT = Path(__file__).resolve().parent
-ALLOWED_DOCS = (
-    "README.md",
-    "ARCHITECTURE.md",
-    "RELEASE_NOTES.md",
-    "main.py",
-    "llm_demo.py",
-    "memory.py",
-    "project_docs.py",
-    "repo_search.py",
-    "request_budget.py",
-    "repo_map.py",
-    "learning_engine.py",
-    "interview_probes.py",
-    "interview_engine.py",
-    "web_app.py",
-    "requirements.txt",
-    "tests/app/test_llm_demo.py",
-)
 MAX_QUERY_LENGTH = 200
-MAX_RESULTS = 5
-WEB_SEARCH_MAX_RESULTS = 16
-DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL = 4_000
-WEB_EVIDENCE_TOKENS_PER_TOOL_CALL = 8_000
-MAX_SNIPPET_LENGTH: int | None = None
-MAX_DOCUMENT_LENGTH: int | None = None
-MAX_PROJECT_FILES = 1500
-MAX_PROJECT_FILE_SIZE: int | None = None
-MAX_PROJECT_SCAN_BYTES: int | None = None
+MAX_PROJECT_FILES = 1500  # 最多列出多少个文件，防止超大仓库拖慢工具
+MAX_PROJECT_FILE_SIZE: int | None = None  # 单文件读取上限（字符数），None 表示不限
+MAX_SNIPPET_WINDOW_LINES = 200  # read_snippet 一次最多返回多少行
+
+# 白名单：只有这些后缀的文件才算“源码或文档”。
 WORKSPACE_SUFFIXES = frozenset(
     {
         ".adoc", ".bat", ".c", ".cfg", ".cmd", ".conf", ".cpp", ".cs", ".css",
@@ -51,6 +49,7 @@ WORKSPACE_SUFFIXES = frozenset(
         ".yml",
     }
 )
+# 黑名单：这些目录不是项目代码（依赖、缓存、构建产物、凭据），整个跳过。
 EXCLUDED_DIRECTORIES = frozenset(
     {
         ".git", ".hg", ".svn", ".venv", "venv", "env", "virtualenv", "node_modules",
@@ -77,6 +76,17 @@ EXCLUDED_SUFFIXES = frozenset(
         ".pyo", ".pt", ".pth", ".safetensors", ".onnx", ".parquet",
     }
 )
+# 文件名里出现这些词，就当作可能含密钥，不读。
+SECRET_NAME_MARKERS = (
+    "secret", "credential", "private_key", "id_rsa", "id_ed25519",
+    "password", "api_key", "apikey", "access_token",
+)
+
+
+def _is_link(path: Path) -> bool:
+    """符号链接或 Windows junction 都可能把路径带出仓库，统一当作链接拒绝。"""
+
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
 
 
 def _excluded_directory(name: str) -> bool:
@@ -89,56 +99,9 @@ def _excluded_directory(name: str) -> bool:
     )
 
 
-def _safe_doc_path(root: Path, doc_id: str) -> Path:
-    if doc_id not in ALLOWED_DOCS:
-        raise ValueError("资料编号不在允许读取的项目文件列表中。")
-    base = root.resolve()
-    candidate = (base / doc_id).resolve()
-    if not candidate.is_relative_to(base) or not candidate.is_file():
-        raise ValueError("指定的项目资料不存在或不可读取。")
-    return candidate
-
-
-def _search(root: Path, query: str) -> str:
-    text = " ".join(query.split())
-    if not text:
-        raise ValueError("query 不能为空。")
-    if len(text) > MAX_QUERY_LENGTH:
-        raise ValueError(f"query 最长为 {MAX_QUERY_LENGTH} 个字符。")
-    terms = [term.casefold() for term in re.findall(r"[A-Za-z0-9_]+", text)]
-    for phrase in re.findall(r"[\u3400-\u9fff]+", text):
-        terms.extend(phrase[index:index + 2] for index in range(max(1, len(phrase) - 1)))
-        if len(phrase) == 1:
-            terms.append(phrase)
-    matches: list[tuple[int, str, str]] = []
-    for doc_id in ALLOWED_DOCS:
-        if not (root / doc_id).is_file():
-            continue
-        path = _safe_doc_path(root, doc_id)
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeError):
-            continue
-        for line_number, line in enumerate(lines, start=1):
-            folded = line.casefold()
-            score = sum(folded.count(term) for term in terms)
-            if score:
-                excerpt = line.strip() if MAX_SNIPPET_LENGTH is None else line.strip()[:MAX_SNIPPET_LENGTH]
-                matches.append((score, doc_id, f"{doc_id}:{line_number}: {excerpt}"))
-    matches.sort(key=lambda item: (-item[0], item[1], item[2]))
-    if not matches:
-        return "没有在允许搜索的项目资料中找到匹配内容。"
-    return "\n".join(item[2] for item in matches[:MAX_RESULTS])
-
-
-def _read(root: Path, doc_id: str) -> str:
-    content = _safe_doc_path(root, doc_id).read_text(encoding="utf-8")
-    if MAX_DOCUMENT_LENGTH is not None and len(content) > MAX_DOCUMENT_LENGTH:
-        return content[:MAX_DOCUMENT_LENGTH] + "\n[资料已截断]"
-    return content
-
-
 def _excluded_relative_path(relative: Path) -> bool:
+    """按目录名、文件名和后缀判断一个相对路径是否该跳过。"""
+
     parts = [part.casefold() for part in relative.parts]
     filename = parts[-1] if parts else ""
     if any(_excluded_directory(part) for part in parts[:-1]):
@@ -146,21 +109,40 @@ def _excluded_relative_path(relative: Path) -> bool:
     if (
         filename.startswith(".env")
         or filename in EXCLUDED_FILENAMES
-        or any(
-            marker in filename
-            for marker in (
-                "secret", "credential", "private_key", "id_rsa", "id_ed25519",
-                "password", "api_key", "apikey", "access_token",
-            )
-        )
+        or any(marker in filename for marker in SECRET_NAME_MARKERS)
     ):
         return True
     return Path(filename).suffix.casefold() in EXCLUDED_SUFFIXES
 
 
-def _fixed_workspace_root(root: Path) -> Path:
+def resolve_repo_root(start: str | Path) -> Path:
+    """从 `start` 往上找含 `.git` 的目录，返回它的真实路径。
+
+    `.git` 可能是目录（普通克隆），也可能是文件（git worktree、子模块）。
+    一直找不到时退回 `start` 本身，这样不在 git 里的项目也能用。
+    """
+
+    try:
+        current = Path(start).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise ValueError("项目目录不存在或不可访问。") from None
+    if current.is_file():
+        current = current.parent
+    for candidate in (current, *current.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return current
+
+
+def checked_root(root: str | Path) -> Path:
+    """确认根目录真实存在、不是链接，并且已经是解析后的真实路径。
+
+    要求“已解析”是为了让后面的比较可靠：调用方先用 `resolve_repo_root`
+    得到真实路径，再交给本模块的其他函数。
+    """
+
     base = Path(root)
-    if base.is_symlink() or getattr(base, "is_junction", lambda: False)():
+    if _is_link(base):
         raise ValueError("项目根目录不能是符号链接或 junction。")
     try:
         resolved = base.resolve(strict=True)
@@ -171,36 +153,44 @@ def _fixed_workspace_root(root: Path) -> Path:
     return base
 
 
-def _safe_workspace_doc_path(root: Path, doc_id: str) -> Path:
-    """Resolve a relative workspace document and reject traversal or escaping links."""
+def safe_repo_path(root: str | Path, relative_path: str) -> Path:
+    """把仓库内的相对路径解析成真实文件路径；任何越界或敏感的路径都抛 ValueError。"""
 
-    if not isinstance(doc_id, str) or not doc_id.strip() or len(doc_id) > 500:
-        raise ValueError("资料编号无效。")
-    normalized = doc_id.replace("\\", "/")
+    if not isinstance(relative_path, str) or not relative_path.strip() or len(relative_path) > 500:
+        raise ValueError("文件路径无效。")
+    normalized = relative_path.replace("\\", "/")
     relative = Path(normalized)
+    # 1. 只接受干净的相对路径：不能是绝对路径，不能有 ""、"."、".." 段。
     if relative.is_absolute() or any(part in {"", ".", ".."} for part in normalized.split("/")):
-        raise ValueError("资料编号必须是项目内的相对文件路径。")
+        raise ValueError("文件路径必须是项目内的相对路径。")
+    # 2. 黑名单和后缀白名单。
     if _excluded_relative_path(relative) or relative.suffix.casefold() not in WORKSPACE_SUFFIXES:
-        raise ValueError("该文件类型或位置不在项目资料读取范围内。")
-    base = _fixed_workspace_root(root)
+        raise ValueError("该文件类型或位置不在可读取范围内。")
+    base = checked_root(root)
+    # 3. 路径上的每一段都不能是链接。
     lexical = base
     for part in relative.parts:
         lexical = lexical / part
-        if lexical.is_symlink() or getattr(lexical, "is_junction", lambda: False)():
-            raise ValueError("不允许通过项目符号链接读取资料。")
+        if _is_link(lexical):
+            raise ValueError("不允许通过符号链接读取文件。")
+    # 4. 解析后仍在仓库内，并且是普通文件。
     try:
         candidate = (base / relative).resolve(strict=True)
     except (OSError, RuntimeError):
-        raise ValueError("指定的项目资料不存在或不可读取。") from None
+        raise ValueError("指定的文件不存在或不可读取。") from None
     if not candidate.is_relative_to(base) or not candidate.is_file():
-        raise ValueError("指定的项目资料不存在或不可读取。")
+        raise ValueError("指定的文件不存在或不可读取。")
     if MAX_PROJECT_FILE_SIZE is not None and candidate.stat().st_size > MAX_PROJECT_FILE_SIZE:
-        raise ValueError("该文件超过项目资料读取大小上限。")
+        raise ValueError("该文件超过读取大小上限。")
     return candidate
 
 
 def _gitignored_directory_rules(base: Path) -> tuple[set[str], set[str]]:
-    """Parse simple directory rules (e.g. '/benchmark_data/', 'dist/') from root .gitignore."""
+    """只解析根目录 `.gitignore` 里最简单的目录规则，例如 `/benchmark_data/`、`dist/`。
+
+    返回 (只匹配根目录下的目录, 任意层级都匹配的目录名)。带通配符和 `!` 的规则跳过：
+    这里只是为了少扫无关目录，不追求完整实现 gitignore 语法。
+    """
 
     root_dirs: set[str] = set()
     any_dirs: set[str] = set()
@@ -243,8 +233,14 @@ def _is_gitignored_relative(relative: Path, root_dirs: set[str], any_dirs: set[s
     return False
 
 
-def _workspace_files(root: Path):
-    base = _fixed_workspace_root(root)
+def iter_repo_files(root: str | Path) -> Iterator[tuple[str, Path]]:
+    """按广度优先列出仓库文件，产出 (相对路径, 真实路径)。
+
+    顺序是确定的：先列当前目录的文件，再进子目录，同层按名字排序（忽略大小写）。
+    顺序确定，路线和测试结果才可复现。最多列 `MAX_PROJECT_FILES` 个。
+    """
+
+    base = checked_root(root)
     root_ignored, any_ignored = _gitignored_directory_rules(base)
     count = 0
     queue: deque[Path] = deque([base])
@@ -282,7 +278,7 @@ def _workspace_files(root: Path):
             ):
                 continue
             try:
-                path = _safe_workspace_doc_path(base, relative.as_posix())
+                path = safe_repo_path(base, relative.as_posix())
             except (OSError, ValueError):
                 continue
             yield relative.as_posix(), path
@@ -299,7 +295,7 @@ def _workspace_files(root: Path):
                 or _is_gitignored_relative(relative, root_ignored, any_ignored)
             ):
                 continue
-            if child.is_symlink() or getattr(child, "is_junction", lambda: False)():
+            if _is_link(child):
                 continue
             try:
                 resolved = child.resolve(strict=True)
@@ -309,75 +305,73 @@ def _workspace_files(root: Path):
                 queue.append(child)
 
 
-def _workspace_terms(query: str) -> list[str]:
+def query_terms(query: str) -> list[str]:
+    """把一句查询拆成匹配用的词：英文按单词，中文按相邻两个字。
+
+    路线生成用它把学生的 `focus`（比如“数据加载”）和文件内容对上。
+    """
+
     text = " ".join(query.split())
     if not text:
         raise ValueError("query 不能为空。")
     if len(text) > MAX_QUERY_LENGTH:
         raise ValueError(f"query 最长为 {MAX_QUERY_LENGTH} 个字符。")
     terms = [term.casefold() for term in re.findall(r"[A-Za-z0-9_]+", text)]
-    for phrase in re.findall(r"[\u3400-\u9fff]+", text):
-        terms.extend(phrase[index:index + 2] for index in range(max(1, len(phrase) - 1)))
+    for phrase in re.findall(r"[㐀-鿿]+", text):
         if len(phrase) == 1:
+            # 旧版这里会把单个汉字加两次，迁移时顺手修正。
             terms.append(phrase)
+        else:
+            terms.extend(phrase[index:index + 2] for index in range(len(phrase) - 1))
     return terms
 
 
-def _search_workspace(root: Path, query: str) -> str:
-    terms = _workspace_terms(query)
-    matches: list[tuple[int, str, str]] = []
-    scanned_bytes = 0
-    for doc_id, _ in _workspace_files(root):
-        try:
-            content = _read_workspace_text(root, doc_id, MAX_PROJECT_FILE_SIZE)
-            size = len(content.encode("utf-8"))
-            if MAX_PROJECT_SCAN_BYTES is not None and scanned_bytes + size > MAX_PROJECT_SCAN_BYTES:
-                break
-            scanned_bytes += size
-            lines = content.splitlines()
-        except (OSError, UnicodeError, ValueError):
-            continue
-        for line_number, line in enumerate(lines, start=1):
-            folded = line.casefold()
-            score = sum(folded.count(term) for term in terms)
-            if score:
-                excerpt = line.strip() if MAX_SNIPPET_LENGTH is None else line.strip()[:MAX_SNIPPET_LENGTH]
-                matches.append((score, doc_id, f"{doc_id}:{line_number}: {excerpt}"))
-    matches.sort(key=lambda item: (-item[0], item[1], item[2]))
-    if not matches:
-        return "没有在当前项目的安全资料范围内找到匹配内容。"
-    return "\n".join(item[2] for item in matches[:MAX_RESULTS])
+def read_repo_text(root: str | Path, relative_path: str, limit: int | None = None) -> str:
+    """经过安全检查后读文件全文；`limit` 不为 None 时最多读 `limit + 1` 个字符。"""
 
-
-def _read_workspace(root: Path, doc_id: str) -> str:
-    content = _read_workspace_text(root, doc_id, MAX_DOCUMENT_LENGTH)
-    if MAX_DOCUMENT_LENGTH is not None and len(content) > MAX_DOCUMENT_LENGTH:
-        return content[:MAX_DOCUMENT_LENGTH] + "\n[资料已截断]"
+    base = checked_root(root)
+    path = safe_repo_path(base, relative_path)
+    with path.open("r", encoding="utf-8") as document:
+        # 打开之后再检查一遍：防止“检查完、打开前”这段时间里路径被换成链接。
+        current_root = base.resolve(strict=True)
+        current_path = path.resolve(strict=True)
+        if (
+            os.path.normcase(str(current_root)) != os.path.normcase(str(base))
+            or not current_path.is_relative_to(current_root)
+        ):
+            raise ValueError("文件不能逃逸出项目目录。")
+        cursor = current_root
+        for part in path.relative_to(base).parts:
+            cursor = cursor / part
+            if _is_link(cursor):
+                raise ValueError("不允许通过符号链接读取文件。")
+        if not os.path.samestat(os.fstat(document.fileno()), os.stat(path)):
+            raise ValueError("文件路径在读取期间发生变化。")
+        content = document.read() if limit is None else document.read(limit + 1)
     return content
 
 
-MAX_SNIPPET_WINDOW_LINES = 200
-
-
-def read_workspace_snippet(
+def read_snippet(
     root: str | Path,
-    doc_id: str,
+    relative_path: str,
     *,
     start_line: int = 1,
     end_line: int = 80,
 ) -> dict[str, object]:
-    """Read a bounded, path-validated source snippet from a workspace file."""
+    """读一段行号窗口（行号从 1 开始，含两端），最多 `MAX_SNIPPET_WINDOW_LINES` 行。
+
+    起始行超过文件末尾时，退到最后一行；窗口被截短时 `truncated_window` 为 True。
+    """
 
     if type(start_line) is not int or type(end_line) is not int or start_line < 1 or end_line < start_line:
         raise ValueError("行号范围无效：start_line 和 end_line 必须是满足 1 <= start <= end 的正整数。")
-    base = _fixed_workspace_root(Path(root))
-    normalized_id = doc_id.replace("\\", "/")
-    content = _read_workspace_text(base, normalized_id, MAX_PROJECT_FILE_SIZE)
-    lines = content.splitlines()
+    base = checked_root(root)
+    normalized = relative_path.replace("\\", "/")
+    lines = read_repo_text(base, normalized, MAX_PROJECT_FILE_SIZE).splitlines()
     total_lines = len(lines)
     if total_lines == 0:
         return {
-            "path": normalized_id,
+            "path": normalized,
             "start_line": 1,
             "end_line": 1,
             "total_lines": 0,
@@ -386,264 +380,11 @@ def read_workspace_snippet(
         }
     actual_start = min(start_line, total_lines)
     capped_end = min(end_line, actual_start + MAX_SNIPPET_WINDOW_LINES - 1, total_lines)
-    snippet = "\n".join(lines[actual_start - 1 : capped_end])
     return {
-        "path": normalized_id,
+        "path": normalized,
         "start_line": actual_start,
         "end_line": capped_end,
         "total_lines": total_lines,
-        "content": snippet,
+        "content": "\n".join(lines[actual_start - 1 : capped_end]),
         "truncated_window": end_line > capped_end,
     }
-
-
-def _read_workspace_text(root: Path, doc_id: str, limit: int | None) -> str:
-    base = _fixed_workspace_root(root)
-    path = _safe_workspace_doc_path(base, doc_id)
-    with path.open("r", encoding="utf-8") as document:
-        # Validate the opened file descriptor as well as the name. This closes
-        # the symlink-swap gap between path validation and opening the file.
-        current_root = base.resolve(strict=True)
-        current_path = path.resolve(strict=True)
-        if (
-            os.path.normcase(str(current_root)) != os.path.normcase(str(base))
-            or not current_path.is_relative_to(current_root)
-        ):
-            raise ValueError("项目资料不能逃逸当前工作区。")
-        cursor = current_root
-        for part in path.relative_to(base).parts:
-            cursor = cursor / part
-            if cursor.is_symlink() or getattr(cursor, "is_junction", lambda: False)():
-                raise ValueError("不允许通过项目符号链接读取资料。")
-        if not os.path.samestat(os.fstat(document.fileno()), os.stat(path)):
-            raise ValueError("项目资料路径在读取期间发生变化。")
-        content = document.read() if limit is None else document.read(limit + 1)
-    return content
-
-
-def _fits_evidence_budget(
-    text: str,
-    char_limit: int | None,
-    token_limit: int | None,
-    token_counter: Callable[[str], int] | None,
-) -> bool:
-    return (
-        (char_limit is None or len(text) <= char_limit)
-        and (token_limit is None or token_counter(text) <= token_limit)
-    )
-
-
-def _fit_prefix(
-    content: str,
-    *,
-    prefix: str,
-    suffix: str,
-    char_limit: int | None,
-    token_limit: int | None,
-    token_counter: Callable[[str], int] | None,
-) -> str:
-    if _fits_evidence_budget(prefix + content, char_limit, token_limit, token_counter):
-        return prefix + content
-    low, high = 0, len(content)
-    while low < high:
-        middle = (low + high + 1) // 2
-        if _fits_evidence_budget(prefix + content[:middle] + suffix, char_limit, token_limit, token_counter):
-            low = middle
-        else:
-            high = middle - 1
-    if not _fits_evidence_budget(prefix + suffix, char_limit, token_limit, token_counter):
-        return ""
-    return prefix + content[:low] + suffix
-
-
-def _fit_evidence_blocks(
-    blocks: list[str],
-    *,
-    char_limit: int | None,
-    token_limit: int | None,
-    token_counter: Callable[[str], int] | None,
-) -> str:
-    accepted = []
-    for block in blocks:
-        candidate = "\n\n".join([*accepted, block])
-        if _fits_evidence_budget(candidate, char_limit, token_limit, token_counter):
-            accepted.append(block)
-            continue
-        if accepted:
-            break
-        header, separator, content = block.partition("\n")
-        if not separator:
-            return ""
-        return _fit_prefix(
-            content,
-            prefix=header + separator,
-            suffix="\n[TRUNCATED]",
-            char_limit=char_limit,
-            token_limit=token_limit,
-            token_counter=token_counter,
-        )
-    return "\n\n".join(accepted)
-
-
-@contextmanager
-def tuned_project_docs_server(
-    root: str | Path = PROJECT_ROOT,
-    *,
-    dynamic: bool = False,
-    token_counter: Callable[[str], int],
-    tool_observer: Callable[[dict], None] | None = None,
-    embedder: object = None,
-    vector_cache_path: str | Path | None = None,
-    search_limit: int | None = None,
-    evidence_budget_tokens: int | None = DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL,
-    reranker: object = None,
-    rerank_candidates: int | None = None,
-):
-    """Production code-first Hybrid (BM25 + Dense + Rerank) or FTS5 tools with per-call evidence budget."""
-    from repo_search import DEFAULT_RERANK_CANDIDATES, Fts5RepositorySearch, HybridCodeRepositorySearch
-
-    project_root = Path(root).resolve()
-    if not project_root.is_dir():
-        raise ValueError("项目目录不存在或不可访问。")
-
-    def allowed_corpus():
-        for doc_id in ALLOWED_DOCS:
-            if not (project_root / doc_id).is_file():
-                continue
-            try:
-                yield doc_id, _read(project_root, doc_id)
-            except (OSError, UnicodeError, ValueError):
-                continue
-
-    effective_limit = search_limit if search_limit is not None else MAX_RESULTS
-    if dynamic or embedder is not None or reranker is not None or search_limit is not None:
-        index = HybridCodeRepositorySearch(
-            project_root,
-            corpus=None if dynamic else allowed_corpus(),
-            embedder=embedder,
-            vector_cache_path=vector_cache_path,
-            code_first=True,
-            default_limit=effective_limit,
-            reranker=reranker,
-            rerank_candidates=DEFAULT_RERANK_CANDIDATES if rerank_candidates is None else rerank_candidates,
-        )
-    else:
-        index = Fts5RepositorySearch(project_root, corpus=allowed_corpus())
-    try:
-        yield build_project_docs_server(
-            project_root,
-            dynamic=dynamic,
-            search_index=index,
-            evidence_budget_tokens=evidence_budget_tokens,
-            token_counter=token_counter,
-            tool_observer=tool_observer,
-        )
-    finally:
-        index.close()
-
-
-def build_project_docs_server(
-    root: str | Path = PROJECT_ROOT,
-    *,
-    dynamic: bool = False,
-    search_index=None,
-    evidence_budget_chars: int | None = None,
-    evidence_budget_tokens: int | None = None,
-    token_counter: Callable[[str], int] | None = None,
-    tool_observer: Callable[[dict], None] | None = None,
-) -> FastMCP:
-    """Build bounded read-only project tools; dynamic mode is used for chosen workspaces."""
-
-    project_root = Path(root).resolve()
-    if not project_root.is_dir():
-        raise ValueError("项目目录不存在或不可访问。")
-    if evidence_budget_chars is not None and evidence_budget_chars < 1:
-        raise ValueError("证据字符预算必须是正整数。")
-    if evidence_budget_tokens is not None and evidence_budget_tokens < 1:
-        raise ValueError("证据 token 预算必须是正整数。")
-    if evidence_budget_tokens is not None and token_counter is None:
-        raise ValueError("设置 token 预算时必须提供 token_counter。")
-    if search_index is not None:
-        index_root = getattr(search_index, "root", None)
-        if index_root is None or Path(index_root).resolve() != project_root:
-            raise ValueError("检索索引必须绑定到当前项目根目录。")
-    server = FastMCP("LangGraph Workspace Docs" if dynamic else "LangGraph Project Docs")
-
-    def bound_evidence(text: str) -> str:
-        if _fits_evidence_budget(text, evidence_budget_chars, evidence_budget_tokens, token_counter):
-            return text
-        return _fit_prefix(
-            text,
-            prefix="",
-            suffix="[TRUNCATED]",
-            char_limit=evidence_budget_chars,
-            token_limit=evidence_budget_tokens,
-            token_counter=token_counter,
-        )
-
-    @server.tool
-    def search_project_docs(query: str) -> str:
-        """在当前仓库的源代码文件（函数/类/组件实现）与项目文档中搜索；query 建议同时包含英文代码标识符/模块名与技术关键词（最多 200 字符，返回最多 5 个源码优先证据块）。"""
-
-        try:
-            if search_index is not None:
-                matches = search_index.search(query)
-                if not matches:
-                    if tool_observer is not None:
-                        tool_observer({"tool": "search_project_docs", "query": query,
-                                       "candidate_ids": [], "returned_ids": [], "omitted_ids": [],
-                                       "token_limit": evidence_budget_tokens, "partial_block": False})
-                    return "没有在当前项目的安全资料范围内找到匹配内容。"
-                blocks = [
-                    (
-                        f"[EVIDENCE id={item.evidence_id} path={item.path} "
-                        f"lines={item.start_line}-{item.end_line} symbol={item.symbol}]\n"
-                        f"{item.content}"
-                    )
-                    for item in matches
-                ]
-                bounded = _fit_evidence_blocks(
-                    blocks,
-                    char_limit=evidence_budget_chars,
-                    token_limit=evidence_budget_tokens,
-                    token_counter=token_counter,
-                )
-                if tool_observer is not None:
-                    returned_ids = re.findall(r"^\[EVIDENCE id=([0-9a-f]{16})\b", bounded, re.MULTILINE)
-                    tool_observer({
-                        "tool": "search_project_docs", "query": query,
-                        "candidate_ids": [item.evidence_id for item in matches],
-                        "returned_ids": returned_ids,
-                        "omitted_ids": [item.evidence_id for item in matches if item.evidence_id not in returned_ids],
-                        "token_limit": evidence_budget_tokens,
-                        "returned_tokens": token_counter(bounded) if token_counter else None,
-                        "partial_block": "[TRUNCATED]" in bounded,
-                    })
-                return bounded or "本轮证据预算不足以包含证据 ID。"
-            result = _search_workspace(project_root, query) if dynamic else _search(project_root, query)
-            return bound_evidence(result)
-        except ValueError as exc:
-            return f"搜索输入无效：{exc}"
-
-    @server.tool
-    def read_project_doc(doc_id: str) -> str:
-        """读取一份仓库内的源代码文件或说明文档全文；doc_id 必须是项目相对文件路径（如 llm_demo.py 或 frontend/src/App.tsx）。"""
-
-        try:
-            result = _read_workspace(project_root, doc_id) if dynamic else _read(project_root, doc_id)
-            bounded = bound_evidence(result)
-            if tool_observer is not None:
-                tool_observer({
-                    "tool": "read_project_doc", "doc_id": doc_id,
-                    "character_truncated": "[资料已截断]" in result,
-                    "token_truncated": bounded != result,
-                    "token_limit": evidence_budget_tokens,
-                    "returned_tokens": token_counter(bounded) if token_counter else None,
-                })
-            return bounded
-        except ValueError as exc:
-            return f"读取被拒绝：{exc}"
-        except UnicodeError:
-            return "读取被拒绝：该文件不是有效的 UTF-8 文本。"
-
-    return server

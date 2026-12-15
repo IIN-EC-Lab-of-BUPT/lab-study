@@ -36,31 +36,31 @@ class SafePathTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_accepts_relative_file_inside_repo(self):
-        path = workspace._safe_workspace_doc_path(self.root, "src/app.py")
+        path = workspace.safe_repo_path(self.root, "src/app.py")
         self.assertEqual(path, self.root / "src" / "app.py")
 
     def test_accepts_windows_separators(self):
-        path = workspace._safe_workspace_doc_path(self.root, "src\\app.py")
+        path = workspace.safe_repo_path(self.root, "src\\app.py")
         self.assertEqual(path, self.root / "src" / "app.py")
 
     def test_rejects_traversal_absolute_and_empty_paths(self):
         for bad in ("../outside.py", "src/../app.py", "./src/app.py", str(self.root / "src/app.py"), "", "   "):
             with self.subTest(path=bad), self.assertRaises(ValueError):
-                workspace._safe_workspace_doc_path(self.root, bad)
+                workspace.safe_repo_path(self.root, bad)
 
     def test_rejects_secrets_and_binary_like_files(self):
         for bad in (".env", "keys/server.pem", "data/train.sqlite", "notes.bin"):
             with self.subTest(path=bad), self.assertRaises(ValueError):
-                workspace._safe_workspace_doc_path(self.root, bad)
+                workspace.safe_repo_path(self.root, bad)
 
     def test_rejects_missing_file(self):
         with self.assertRaises(ValueError):
-            workspace._safe_workspace_doc_path(self.root, "src/missing.py")
+            workspace.safe_repo_path(self.root, "src/missing.py")
 
     def test_rejects_unresolved_root(self):
         # 根目录必须是已解析的真实路径，防止调用方传入会“漂移”的路径。
         with self.assertRaises(ValueError):
-            workspace._safe_workspace_doc_path(self.root / "src" / "..", "src/app.py")
+            workspace.safe_repo_path(self.root / "src" / "..", "src/app.py")
 
     def test_rejects_symlink_escape(self):
         outside = tempfile.TemporaryDirectory()
@@ -72,7 +72,7 @@ class SafePathTest(unittest.TestCase):
         except (OSError, NotImplementedError):
             self.skipTest("当前系统不允许创建符号链接")
         with self.assertRaises(ValueError):
-            workspace._safe_workspace_doc_path(self.root, "src/link.py")
+            workspace.safe_repo_path(self.root, "src/link.py")
 
 
 class WorkspaceFilesTest(unittest.TestCase):
@@ -94,14 +94,14 @@ class WorkspaceFilesTest(unittest.TestCase):
             }
         )
         self.addCleanup(tmp.cleanup)
-        listed = [relative for relative, _ in workspace._workspace_files(root)]
+        listed = [relative for relative, _ in workspace.iter_repo_files(root)]
         # 广度优先：先列根目录的文件（按名字排序），再进子目录。
         self.assertEqual(listed, ["README.md", "train.py", "pkg/model.py"])
 
     def test_paths_point_to_real_files(self):
         tmp, root = make_repo({"a.py": "x = 1\n"})
         self.addCleanup(tmp.cleanup)
-        ((relative, path),) = list(workspace._workspace_files(root))
+        ((relative, path),) = list(workspace.iter_repo_files(root))
         self.assertEqual(relative, "a.py")
         self.assertEqual(path.read_text(encoding="utf-8"), "x = 1\n")
 
@@ -115,35 +115,79 @@ class ReadSnippetTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_reads_requested_window(self):
-        snippet = workspace.read_workspace_snippet(self.root, "big.py", start_line=3, end_line=5)
+        snippet = workspace.read_snippet(self.root, "big.py", start_line=3, end_line=5)
         self.assertEqual(snippet["content"], "line 3\nline 4\nline 5")
         self.assertEqual((snippet["start_line"], snippet["end_line"]), (3, 5))
         self.assertEqual(snippet["total_lines"], 300)
         self.assertFalse(snippet["truncated_window"])
 
     def test_caps_window_at_200_lines(self):
-        snippet = workspace.read_workspace_snippet(self.root, "big.py", start_line=1, end_line=300)
+        snippet = workspace.read_snippet(self.root, "big.py", start_line=1, end_line=300)
         self.assertEqual(snippet["end_line"], 200)
         self.assertTrue(snippet["truncated_window"])
 
     def test_clamps_start_past_end_of_file(self):
-        snippet = workspace.read_workspace_snippet(self.root, "big.py", start_line=999, end_line=1000)
+        snippet = workspace.read_snippet(self.root, "big.py", start_line=999, end_line=1000)
         self.assertEqual((snippet["start_line"], snippet["end_line"]), (300, 300))
 
     def test_empty_file(self):
-        snippet = workspace.read_workspace_snippet(self.root, "empty.py", start_line=1, end_line=10)
+        snippet = workspace.read_snippet(self.root, "empty.py", start_line=1, end_line=10)
         self.assertEqual(snippet["content"], "")
         self.assertEqual(snippet["total_lines"], 0)
 
     def test_rejects_invalid_line_range(self):
         for start, end in ((0, 5), (5, 4), ("1", 5)):
             with self.subTest(start=start, end=end), self.assertRaises(ValueError):
-                workspace.read_workspace_snippet(self.root, "big.py", start_line=start, end_line=end)
+                workspace.read_snippet(self.root, "big.py", start_line=start, end_line=end)
 
     def test_read_text_goes_through_safe_path(self):
-        self.assertTrue(workspace._read_workspace_text(self.root, "big.py", None).startswith("line 1\n"))
+        self.assertTrue(workspace.read_repo_text(self.root, "big.py", None).startswith("line 1\n"))
         with self.assertRaises(ValueError):
-            workspace._read_workspace_text(self.root, "../big.py", None)
+            workspace.read_repo_text(self.root, "../big.py", None)
+
+
+class RepoRootTest(unittest.TestCase):
+    def test_walks_up_to_git_directory(self):
+        tmp, root = make_repo({"pkg/sub/mod.py": "x = 1\n"})
+        self.addCleanup(tmp.cleanup)
+        (root / ".git").mkdir()
+        self.assertEqual(workspace.resolve_repo_root(root / "pkg" / "sub"), root)
+        self.assertEqual(workspace.resolve_repo_root(root / "pkg" / "sub" / "mod.py"), root)
+
+    def test_git_file_counts_as_repo_root(self):
+        # git worktree 和子模块里，.git 是一个文件而不是目录。
+        tmp, root = make_repo({".git": "gitdir: /elsewhere\n", "a/b.py": ""})
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(workspace.resolve_repo_root(root / "a"), root)
+
+    def test_falls_back_to_start_without_git(self):
+        tmp, root = make_repo({"a/b.py": ""})
+        self.addCleanup(tmp.cleanup)
+        # 临时目录的上层也可能恰好在某个 git 仓库里，所以只断言结果是 a 或它的上层。
+        found = workspace.resolve_repo_root(root / "a")
+        self.assertTrue((root / "a").is_relative_to(found))
+
+    def test_result_is_accepted_by_checked_root(self):
+        tmp, root = make_repo({"a.py": ""})
+        self.addCleanup(tmp.cleanup)
+        (root / ".git").mkdir()
+        self.assertEqual(workspace.checked_root(workspace.resolve_repo_root(str(root))), root)
+
+    def test_missing_directory(self):
+        with self.assertRaises(ValueError):
+            workspace.resolve_repo_root(Path(tempfile.gettempdir()) / "lab-study-does-not-exist-123")
+
+
+class QueryTermsTest(unittest.TestCase):
+    def test_splits_english_words_and_chinese_bigrams(self):
+        self.assertEqual(workspace.query_terms("Load 数据加载"), ["load", "数据", "据加", "加载"])
+
+    def test_single_chinese_char_and_limits(self):
+        self.assertEqual(workspace.query_terms("图"), ["图"])
+        with self.assertRaises(ValueError):
+            workspace.query_terms("   ")
+        with self.assertRaises(ValueError):
+            workspace.query_terms("x" * 201)
 
 
 if __name__ == "__main__":

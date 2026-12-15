@@ -1,6 +1,6 @@
-"""chunking.py 的离线测试：各语言分块和内容指纹。
+"""symbols.py 的离线测试：Python 符号定位和内容指纹。
 
-Python / Markdown / YAML 的用例迁自旧版 tests/shared/test_repo_search.py。
+Python 分块用例迁自旧版 tests/shared/test_repo_search.py。
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from lab_study.chunking import (
+from lab_study.symbols import (
     CodeChunk,
     _PythonChunkBuilder,
     _ast_start,
@@ -136,87 +136,15 @@ DONE = 2
             [(1, 80), (69, 148), (137, 169)],
         )
 
-    def test_markdown_and_yaml_are_split_by_their_native_structure(self):
-        markdown = "# Intro\nStart here.\n\n## Install\nUse pip.\n\n## Run\nRun app.\n"
-        yaml = "database:\n  pool_size: 8\n  timeout: 5\nlogging:\n  level: INFO\n"
-
-        md_chunks = chunk_text("README.md", markdown)
-        yaml_chunks = chunk_text("config.yml", yaml)
-
-        self.assertEqual([chunk.symbol for chunk in md_chunks], ["Intro", "Install", "Run"])
-        self.assertEqual([chunk.symbol for chunk in yaml_chunks], ["database", "logging"])
-        self.assertIn("pool_size: 8", yaml_chunks[0].content)
-
-    def test_markdown_chunks_preserve_preamble_and_nested_heading_ranges(self):
-        source = (
-            "Overview\n# Guide\nGuide body\n## Setup\nInstall\n"
-            "### Windows\nUse PowerShell\n## Run\nRun command\n# FAQ\nQuestion\n"
-        )
-
-        chunks = chunk_text("guide.md", source)
-
-        self.assertEqual(
-            [(chunk.symbol, chunk.start_line, chunk.end_line) for chunk in chunks],
-            [
-                ("preamble", 1, 1),
-                ("Guide", 2, 9),
-                ("Setup", 4, 7),
-                ("Windows", 6, 7),
-                ("Run", 8, 9),
-                ("FAQ", 10, 11),
-            ],
-        )
-
-    def test_yaml_chunks_keep_preamble_and_only_split_at_top_level_keys(self):
-        source = (
-            "# defaults\ndatabase:\n  pool_size: 8\n  retry:\n    count: 3\n"
-            "logging:\n  level: INFO\ncache:\n  enabled: true\n"
-        )
-
-        chunks = chunk_text("settings.yml", source)
-
-        self.assertEqual(
-            [(chunk.symbol, chunk.start_line, chunk.end_line) for chunk in chunks],
-            [
-                ("preamble", 1, 1),
-                ("database", 2, 5),
-                ("logging", 6, 7),
-                ("cache", 8, 9),
-            ],
-        )
-
-    def test_single_section_files_need_no_preamble_or_following_section(self):
-        for path, text, symbol in (
-            ("README.md", "# Guide\nRead here\n", "Guide"),
-            ("config.yml", "database:\n  pool_size: 8\n", "database"),
+    def test_non_python_files_fall_back_to_line_chunks(self):
+        for path, text, last_line in (
+            ("README.md", "# Guide\nRead here\n", 2),
+            ("config.yml", "database:\n  pool_size: 8\n", 2),
+            ("app.ts", "export function load() {\n  return 1;\n}\n", 3),
         ):
             with self.subTest(path=path):
-                chunks = chunk_text(path, text)
-                self.assertEqual(len(chunks), 1)
-                self.assertEqual((chunks[0].symbol, chunks[0].start_line, chunks[0].end_line), (symbol, 1, 2))
-
-
-    def test_typescript_and_go_split_by_declarations(self):
-        ts = (
-            "import { x } from './x';\n"
-            "export async function load(path: string) {\n"
-            "  if (path) {\n"
-            "    return x(path);\n"
-            "  }\n"
-            "}\n"
-            "export const save = (v: number) => {\n"
-            "  return v; // close } in comment\n"
-            "};\n"
-        )
-        go = "package main\n\nfunc (s *Server) Start(port int) error {\n\treturn nil\n}\n"
-        self.assertEqual(
-            [(c.symbol, c.start_line, c.end_line) for c in chunk_text("app.ts", ts)],
-            [("module", 1, 1), ("load", 2, 6), ("save", 7, 9)],
-        )
-        self.assertEqual(
-            [(c.symbol, c.start_line, c.end_line) for c in chunk_text("server.go", go)],
-            [("module", 1, 2), ("Start", 3, 5)],
-        )
+                (chunk,) = chunk_text(path, text)
+                self.assertEqual((chunk.symbol, chunk.start_line, chunk.end_line), ("file", 1, last_line))
 
 
 class ContentHashTest(unittest.TestCase):

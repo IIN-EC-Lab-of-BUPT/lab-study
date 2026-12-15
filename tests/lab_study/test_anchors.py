@@ -12,7 +12,7 @@ from lab_study.anchors import (
     resolve_anchor_drift,
     validate_anchor,
 )
-from lab_study.chunking import chunk_text
+from lab_study.symbols import chunk_text
 
 STORE_SOURCE = (
     "# 文件用途：SQLite 状态存储层。\n"

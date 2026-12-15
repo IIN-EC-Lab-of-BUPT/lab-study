@@ -13,7 +13,7 @@
    | `relocated` | 行号挪了，内容没变，自动更新行号 | 上面加了 5 行注释 |
    | `drifted` | 代码已演进：内容变了或找不到了，提示复核 | 函数体被改了、被删了 |
 
-   判断靠内容指纹（见 `chunking.compute_content_hash`），不靠行号：行号只是“上次在哪”，
+   判断靠内容指纹（见 `symbols.compute_content_hash`），不靠行号：行号只是“上次在哪”，
    指纹才说明“还是不是同一段代码”。
 
 本模块只依赖单个文件的分块结果，不需要整个仓库的依赖图，所以检查一个锚点只读一个文件。
@@ -35,7 +35,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from lab_study.chunking import CodeChunk, chunk_text, compute_content_hash
+from lab_study.symbols import CodeChunk, chunk_text, compute_content_hash
 from lab_study.workspace import MAX_PROJECT_FILE_SIZE, read_repo_text
 
 # 这些是“没有具体符号”时的兜底块名，选默认锚点时尽量避开。

@@ -13,7 +13,8 @@
 实验室仓库大部分是 Python，所以只给 Python 做了符号级的切法；
 其他语言的文件仍能挂锚点，只是按行数定位。
 
-太长的块按 120 行（兜底切法 80 行）拆开，相邻两块重叠 12 行。
+函数、类、方法不论多长都是完整的一块，不拆：锚点要指向整个符号，拆开反而要再拼回去。
+只有按行切的部分（`module` 块和兜底切法）每块最多 80 行，相邻两块重叠 12 行。
 
 内容指纹（`compute_content_hash`）：去掉首尾空行和每行行尾空白后算 SHA-256，取前 16 位。
 行尾多几个空格不算改动；缩进或逻辑一改，指纹就变，用来判断锚点是否“代码已演进”。
@@ -39,7 +40,6 @@ from typing import Iterator
 
 from lab_study.workspace import MAX_PROJECT_FILE_SIZE, iter_repo_files, read_repo_text
 
-MAX_CHUNK_LINES = 120  # 函数、类等“有结构”的块最长多少行
 GENERIC_CHUNK_LINES = 80  # 兜底按行切时每块多少行
 CHUNK_OVERLAP_LINES = 12  # 长块拆开时相邻两块重叠的行数
 
@@ -52,7 +52,11 @@ def compute_content_hash(content: str) -> str:
 
 @dataclass(frozen=True)
 class CodeChunk:
-    """一个代码块。行号从 1 开始，含两端；`symbol` 是函数名、`Class.method`、标题或 `module`/`file`。"""
+    """一个代码块。行号从 1 开始，含两端。
+
+    `symbol` 是函数名、类名、`Class.method`，或兜底名：`module`（Python 里不属于任何函数和类的代码）、
+    `file`（非 Python 文件或语法错误时按行切出的块）。
+    """
 
     chunk_id: str
     path: str
@@ -132,13 +136,10 @@ class _PythonChunkBuilder:
         end = min(len(self.lines), end)
         if start > end:
             return
-        self.chunks.extend(
-            _line_chunks(
-                self.path, self.lines, start, end, symbol,
-                max_lines=MAX_CHUNK_LINES,
-                overlap=CHUNK_OVERLAP_LINES,
-            )
-        )
+        # 符号块不按行数拆：再长的函数也是一块。
+        content = "\n".join(self.lines[start - 1:end])
+        if content.strip():
+            self.chunks.append(_make_chunk(self.path, start, end, symbol, content))
         for line_number in range(start, end + 1):
             self.covered[line_number - 1] = True
 

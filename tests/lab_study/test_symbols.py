@@ -112,19 +112,22 @@ DONE = 2
         self.assertEqual(len(invalid), 1)
         self.assertEqual(invalid[0].symbol, "file")
 
-    def test_python_chunking_splits_oversized_functions_with_overlap(self):
-        source = "def large():\n" + "\n".join(f"    value_{index} = {index}" for index in range(180))
+    def test_long_function_stays_one_chunk(self):
+        source = "def large():\n" + "\n".join(f"    value_{index} = {index}" for index in range(300))
 
         chunks = chunk_text("large.py", source)
 
-        self.assertGreater(len(chunks), 1)
-        self.assertEqual(chunks[0].symbol, "large")
-        self.assertEqual(chunks[1].symbol, "large")
+        self.assertEqual([(c.symbol, c.start_line, c.end_line) for c in chunks], [("large", 1, 301)])
+
+    def test_long_module_code_is_still_split_by_lines(self):
+        source = "\n".join(f"value_{index} = {index}" for index in range(169))
+
+        chunks = chunk_text("settings.py", source)
+
         self.assertEqual(
-            [(chunk.start_line, chunk.end_line) for chunk in chunks],
-            [(1, 120), (109, 181)],
+            [(c.symbol, c.start_line, c.end_line) for c in chunks],
+            [("module", 1, 80), ("module", 69, 148), ("module", 137, 169)],
         )
-        self.assertGreater(chunks[0].end_line, chunks[1].start_line)
 
     def test_plain_text_fallback_keeps_exact_chunk_boundaries(self):
         source = "\n".join(f"line_{index}" for index in range(1, 170))

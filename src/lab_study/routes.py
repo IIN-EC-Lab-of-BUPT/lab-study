@@ -51,6 +51,9 @@ IMPORT_EDGE_WEIGHT = 2.5
 FROM_IMPORT_EDGE_WEIGHT = 3.0
 NAME_REFERENCE_EDGE_WEIGHT = 0.6
 
+# 给了 focus 时，PageRank 先验里主题相关度占的比例，其余按默认先验。
+FOCUS_PRIOR_SHARE = 0.8
+
 # 这些目录下的代码默认不进路线，除非学生的 focus 明确提到它们。
 AUXILIARY_DIRECTORIES = frozenset({"experiments", "benchmarks", "benchmark", "examples", "demos", "migrations"})
 AUXILIARY_FOCUS_KEYWORDS = ("experiment", "benchmark", "example", "实验", "评测", "示例")
@@ -121,7 +124,8 @@ class RepoGraph:
 
         每一轮，每个文件把自己的分数按边权分给它依赖的文件；
         另有 `1 - damping` 的分数按“先验”重新分配。先验默认偏向源码、偏离测试，
-        给了 `personalization` 时就用它，结果会偏向主题相关的文件。
+        给了 `personalization` 时，先验改为“80% 按主题相关度 + 20% 按默认先验”：
+        结果偏向主题相关的文件，其余文件仍按核心程度排序，不会全部变成 0。
         没有出边的文件（不依赖别人）把分数按先验均摊，避免分数“漏掉”。
         """
 
@@ -133,7 +137,12 @@ class RepoGraph:
             raw = {node: max(0.0, float(personalization.get(node, 0.0))) for node in nodes}
             total = sum(raw.values())
             if total > 0:
-                prior = {node: raw[node] / total for node in nodes}
+                # 旧版直接用相关度替换先验：只有一个文件命中、它又不依赖别人时，其余文件分数全是 0，
+                # 路线后几步只能按文件名凑数。混入一部分默认先验来避免这个问题。
+                prior = {
+                    node: FOCUS_PRIOR_SHARE * raw[node] / total + (1 - FOCUS_PRIOR_SHARE) * prior[node]
+                    for node in nodes
+                }
 
         ranks = dict(prior)
         out_totals = {node: sum(self.out_edges.get(node, {}).values()) for node in nodes}

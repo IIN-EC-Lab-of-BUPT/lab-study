@@ -67,10 +67,16 @@ class SymbolGateTest(RepoTestCase):
         anchor = validate_anchor(self.root, "pkg\\util.py", "helper", strict_symbol=True)
         self.assertEqual(anchor.path, "pkg/util.py")
 
-    def test_long_function_split_into_chunks_becomes_one_anchor(self):
+    def test_class_body_split_around_methods_becomes_one_anchor(self):
+        source = "class Box:\n    a = 1\n\n    def get(self):\n        return self.a\n    b = 2\n"
+        chunks = chunk_text("box.py", source)
+        self.assertEqual([c.symbol for c in chunks], ["Box", "Box.get", "Box"])
+        anchor = anchor_from_chunks("box.py", chunks, "Box", strict_symbol=True)
+        self.assertEqual((anchor.start_line, anchor.end_line), (1, 6))
+
+    def test_long_function_is_one_anchor(self):
         source = "def large():\n" + "\n".join(f"    v{i} = {i}" for i in range(180)) + "\n"
         chunks = chunk_text("large.py", source)
-        self.assertGreater(len(chunks), 1)
         anchor = anchor_from_chunks("large.py", chunks, "large", strict_symbol=True)
         self.assertEqual((anchor.start_line, anchor.end_line), (1, 181))
 

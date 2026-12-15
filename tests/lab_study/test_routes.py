@@ -74,6 +74,18 @@ class GraphTest(RouteTestCase):
         focused = graph.pagerank(compute_seed_weights(graph, "compute_invoice_total billing"))
         self.assertEqual(max(focused, key=focused.get), "billing.py")
 
+    def test_focus_on_isolated_file_keeps_others_ranked_by_structure(self):
+        # 只有 billing 命中 focus，且它不依赖别人：其余文件仍要按核心程度排序，而不是全为 0。
+        graph = build_repo_graph(self.root)
+        seeds = compute_seed_weights(graph, "invoice")
+        self.assertEqual(set(seeds), {"billing.py"})
+        focused = graph.pagerank(seeds)
+        self.assertEqual(max(focused, key=focused.get), "billing.py")
+        self.assertAlmostEqual(sum(focused.values()), 1.0)
+        self.assertTrue(all(score > 0 for score in focused.values()))
+        self.assertGreater(focused["store.py"], focused["service.py"])
+        self.assertGreater(focused["service.py"], focused["cli.py"])
+
     def test_overview_lists_entrypoint_and_skips_noise(self):
         self.write(".gitignore", "/custom_dataset/\n")
         self.write("benchmark_data/foreign.py", "if __name__ == '__main__':\n    pass\n")

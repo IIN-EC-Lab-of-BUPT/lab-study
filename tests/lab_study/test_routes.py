@@ -131,6 +131,27 @@ class EdgeTest(RouteTestCase):
         graph = build_repo_graph(self.root)
         self.assertEqual(set(graph.out_edges["user.py"]), {"billing.py"})
 
+    def test_locally_defined_name_does_not_link_elsewhere(self):
+        # local.py 自己定义了 compute_invoice_total，用的是本地版本，不该连到 billing.py。
+        self.write("local.py", "def compute_invoice_total(c):\n    return c\n\nx = compute_invoice_total(1)\n")
+        graph = build_repo_graph(self.root)
+        self.assertNotIn("billing.py", graph.out_edges["local.py"])
+
+    def test_explicit_import_wins_over_same_name_elsewhere(self):
+        # 两个文件都定义了 compute_invoice_total；user.py 写明从 billing 导入，就不该连到 legacy.py。
+        self.write("legacy.py", "def compute_invoice_total(c):\n    return c\n")
+        self.write("user.py", "from billing import compute_invoice_total\ncompute_invoice_total(1)\n")
+        graph = build_repo_graph(self.root)
+        self.assertEqual(set(graph.out_edges["user.py"]), {"billing.py"})
+
+    def test_method_usage_requires_class_name(self):
+        self.write("other.py", "class Other:\n    def save(self):\n        return 0\n")
+        self.write("caller.py", "from other import Other\nOther().save()\n")
+        graph = build_repo_graph(self.root)
+        # caller.py 用到了 save，但用的是 Other，不算 StateStore.save 的使用者。
+        self.assertEqual(graph.files["store.py"].symbol_usage["StateStore.save"], 1)
+        self.assertEqual(graph.files["other.py"].symbol_usage["Other.save"], 1)
+
     def test_syntax_error_file_is_a_node_without_edges(self):
         self.write("broken.py", "def broken(:\n")
         graph = build_repo_graph(self.root)
@@ -166,35 +187,56 @@ class OrderTest(RouteTestCase):
 
 
 class GenerateRouteTest(RouteTestCase):
-    def test_overview_route_for_beginner_starts_with_readme(self):
+    def test_overview_layer_lists_modules_top_down(self):
         self.write("README.md", "# Demo\nRun cli.py\n")
         self.write("tests/test_store.py", "from store import StateStore\n")
         route = generate_route(self.root, goal="overview", level="beginner")
-        paths = [s["anchor"]["path"] for s in route["steps"]]
-        self.assertEqual(paths[0], "README.md")
-        self.assertIn("项目说明", route["steps"][0]["title"])
-        self.assertLess(paths.index("cli.py"), paths.index("service.py"))
-        self.assertLess(paths.index("service.py"), paths.index("store.py"))
+        overview = route["overview"]
+        self.assertEqual(overview["read_first"], "README.md")
+        paths = [m["path"] for m in overview["modules"]]
+        self.assertEqual(paths[:3], ["cli.py", "service.py", "store.py"])
         self.assertNotIn("tests/test_store.py", paths)
-        self.assertEqual([s["id"] for s in route["steps"]], [f"step-{i}" for i in range(1, len(paths) + 1)])
+        service = overview["modules"][1]
+        self.assertEqual((service["calls"], service["called_by"]), (["store.py"], ["cli.py"]))
+        self.assertEqual(overview["modules"][0]["anchor"]["symbol"], "main")
+        self.assertTrue(overview["mermaid"].startswith("flowchart TD"))
+        self.assertIn("M1 --> M2", overview["mermaid"])
 
-    def test_steps_carry_valid_anchor_and_concept_key(self):
-        route = generate_route(self.root, goal="overview", level="experienced")
-        self.assertNotIn("README.md", [s["anchor"]["path"] for s in route["steps"]])
-        for step in route["steps"]:
-            anchor = step["anchor"]
-            self.assertEqual(step["concept_key"], f"{anchor['path']}::{anchor['symbol']}")
-            self.assertEqual(len(anchor["content_hash"]), 16)
-            for key in ("title", "why", "read_guide", "summary"):
-                self.assertTrue(step[key])
-        self.assertTrue(route["mermaid"].startswith("flowchart TD"))
+    def test_read_first_only_for_beginners_with_readme(self):
+        self.assertEqual(generate_route(self.root)["overview"]["read_first"], "")
+        self.write("README.md", "# Demo\n")
+        self.assertEqual(generate_route(self.root, level="experienced")["overview"]["read_first"], "")
+
+    def test_deep_dive_candidates_carry_gated_anchors(self):
+        route = generate_route(self.root, goal="overview")
+        candidates = route["deep_dive_candidates"]
+        self.assertEqual(candidates[0]["path"], "store.py")  # 全局 PageRank 最高
+        for entry in candidates:
+            for item in entry["symbols"]:
+                self.assertEqual(item["anchor"]["path"], entry["path"])
+                self.assertEqual(item["anchor"]["symbol"], item["symbol"])
+                self.assertEqual(len(item["anchor"]["content_hash"]), 16)
+                self.assertFalse(item["symbol"].split(".")[-1].startswith("_"))
+
+    def test_deep_dive_symbols_sorted_by_usage(self):
+        self.write("util.py", "def rarely():\n    return 1\n\ndef popular():\n    return 2\n\ndef _hidden():\n    return 3\n")
+        self.write("u1.py", "from util import popular\n")
+        self.write("u2.py", "from util import popular, rarely\n")
+        route = generate_route(self.root)
+        util = next(e for e in route["deep_dive_candidates"] if e["path"] == "util.py")
+        self.assertEqual([(i["symbol"], i["used_by_files"]) for i in util["symbols"]], [("popular", 2), ("rarely", 1)])
+
+    def test_method_usage_counts_attribute_calls(self):
+        graph = build_repo_graph(self.root)
+        self.assertEqual(graph.files["store.py"].symbol_usage["StateStore.save"], 1)
 
     def test_feature_route_follows_focus(self):
-        # 假仓库只有 4 个文件，全部进路线；这里检查 focus 选中的符号，以及排序仍是调用方在前。
         route = generate_route(self.root, goal="feature", focus="compute_invoice_total")
-        by_path = {s["anchor"]["path"]: s for s in route["steps"]}
+        first = route["deep_dive_candidates"][0]
+        self.assertEqual(first["path"], "billing.py")
+        self.assertEqual(first["symbols"][0]["symbol"], "compute_invoice_total")
+        by_path = {m["path"]: m for m in route["overview"]["modules"]}
         self.assertEqual(by_path["billing.py"]["anchor"]["symbol"], "compute_invoice_total")
-        self.assertEqual(route["steps"][0]["anchor"]["path"], "cli.py")
         self.assertIn("focus", route["summary"])
 
     def test_route_is_deterministic(self):
@@ -211,7 +253,8 @@ class GenerateRouteTest(RouteTestCase):
     def test_empty_repo_gives_empty_route(self):
         with tempfile.TemporaryDirectory() as tmp:
             route = generate_route(Path(tmp).resolve())
-        self.assertEqual(route["steps"], [])
+        self.assertEqual(route["overview"]["modules"], [])
+        self.assertEqual(route["deep_dive_candidates"], [])
 
 
 class EntrypointAndSymbolTest(RouteTestCase):

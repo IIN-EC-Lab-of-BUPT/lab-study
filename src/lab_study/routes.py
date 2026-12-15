@@ -1,24 +1,35 @@
-"""阅读路线：按文件之间的导入关系，算出“先读什么、后读什么”。
+"""阅读路线：先给全貌，再给深挖候选。
 
-宿主模型能回答“这个函数做什么”，但面对一个陌生仓库，它不会主动给出一条整体路线。
-本模块用确定性算法排路线，同一份代码每次结果都一样，可测试、可复现。分三步：
+新人学一个陌生仓库，顺序应该是自顶向下：先看清有哪几个模块、各管什么、谁调用谁，
+再挑值得学的技术细节深挖。所以路线分两层，两层由不同的角色负责：
+
+| 层 | 回答什么 | 谁负责 |
+|---|---|---|
+| 第一层：全貌 | 有哪些模块、各自职责、调用关系 | 本模块，确定性算法 |
+| 第二层：深挖 | 哪些技术细节值得学、面试可能怎么问 | 宿主模型读代码后判断，从本模块给的候选里挑 |
+
+“结构上核心”可以计算，“值得学”是判断题：一个被所有文件导入的 `config.py` PageRank 很高，
+但读它学不到什么；一段带退避的重试逻辑可能只被调用一次，却是面试常问的点。
+所以第二层不让 PageRank 直接拍板，只让它圈出候选范围，免得模型在几百个文件里大海捞针。
+
+实现分四步：
 
 1. **建依赖图**（`build_repo_graph`）：每个文件是一个节点。A 导入 B，就连一条 A → B 的边；
    A 用到了 B 里定义的名字，再连一条较弱的边。只解析 Python，其他文件只做节点、没有边。
-2. **算重要性**（`RepoGraph.pagerank`）：PageRank 的直觉是“被很多文件依赖的文件更核心”。
-   给了 `focus`（学生想学的主题）时，先按关键词给相关文件加权，再算 PageRank，
-   这叫 Personalized PageRank，结果会偏向和主题相关的那片代码。
-3. **排顺序**（`generate_route`）：选出最重要的几个文件，按“调用方在前、被调用方在后”排序：
-   先看入口，知道整体流程，再往下看被调用的底层模块。每一步都经过符号门禁生成锚点。
+2. **算重要性**（`RepoGraph.pagerank`）：被很多文件依赖的文件更核心。给了 `focus` 时，
+   先按关键词给相关文件加权（Personalized PageRank），结果偏向主题相关的那片代码。
+3. **全貌**（`generate_route` 的 `overview`）：选出入口和核心模块，按“调用方在前、
+   被调用方在后”排序，附 Mermaid 图和每个模块的调用关系。
+4. **深挖候选**（`generate_route` 的 `deep_dive_candidates`）：按 PageRank 取前几个文件，
+   每个文件列出几个公开符号和它们被多少文件用到。每个候选都带锚点，已经过符号门禁。
 
-路线里的标题、“为什么先读”和“阅读抓手”是确定性的模板文字。旧版会再调一次模型润色，
-现在这件事交给宿主模型：MCP 只返回候选路线，不保存。
+MCP 只返回候选，不保存。标题和说明文字是模板，宿主模型可以改写。
 
 来源：旧版 `repo_map.py`。新旧对照：
 
 | 新 | 旧 |
 |---|---|
-| `generate_route`（同步函数） | `generate_learning_plan`（异步，内部调用模型润色） |
+| `generate_route`（同步，全貌 + 深挖候选两层） | `generate_learning_plan`（异步，一串步骤，内部调用模型润色） |
 | `route_anchor` | `RepoGraph.validate_anchor` |
 | 锚点相关 | 移到 `anchors.py` |
 
@@ -71,7 +82,7 @@ class FileNode:
     chunks: list[CodeChunk]
     is_entrypoint: bool = False
     summary_hint: str = ""
-    # 顶层符号 → 有多少个别的文件用到了它。选“这一步重点读哪个符号”时用。
+    # 符号 → 有多少个别的文件用到了它。挑重点符号和深挖候选时用。
     symbol_usage: dict[str, int] = field(default_factory=dict)
 
 
@@ -328,6 +339,7 @@ def build_repo_graph(root: str | Path) -> RepoGraph:
     for path, tree in parsed_py.items():
         referenced_names: set[str] = set()
         names_used_by[path] = referenced_names
+        imported_names: set[str] = set()  # `from x import name` 明确给出了来源的名字
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -345,23 +357,33 @@ def build_repo_graph(root: str | Path) -> RepoGraph:
                     if sub_resolved:
                         add_edge(path, sub_resolved, FROM_IMPORT_EDGE_WEIGHT)
                     referenced_names.add(alias.name)
+                    imported_names.add(alias.asname or alias.name)
             elif isinstance(node, ast.Name):
                 referenced_names.add(node.id)
             elif isinstance(node, ast.Attribute):
                 referenced_names.add(node.attr)
 
         # 用到的名字只在 1–3 个文件里定义过才连边；`run`、`main` 这种到处都有的名字不可信。
+        # 文件自己定义了这个名字，或者已经用 `from x import 名字` 写明了来源，就不再按名字猜。
         for sym_name in referenced_names:
             owners = symbol_owners.get(sym_name, [])
+            if path in owners or sym_name in imported_names:
+                continue
             if 1 <= len(owners) <= 3:
                 for owner in owners:
                     add_edge(path, owner, NAME_REFERENCE_EDGE_WEIGHT)
 
-    # 统计每个顶层符号被多少个别的文件用到。
-    for name, owners in symbol_owners.items():
-        users = sum(1 for path, names in names_used_by.items() if name in names and path not in owners)
-        for owner in owners:
-            files[owner].symbol_usage[name] = users
+    # 统计每个符号被多少个别的文件用到。
+    # 方法 `StateStore.save` 要求那个文件同时用到了类名 `StateStore` 和方法名 `save`，
+    # 否则 `close`、`to_dict` 这种很多类都有的方法名会被到处算上。
+    for path, node in files.items():
+        for symbol in node.defined_symbols:
+            parts = symbol.split(".")
+            node.symbol_usage[symbol] = sum(
+                1
+                for other, names in names_used_by.items()
+                if other != path and parts[-1] in names and parts[0] in names
+            )
 
     graph = RepoGraph(canonical_root, merkle, files, out_edges, in_edges)
     if len(_GRAPH_CACHE) > 16:
@@ -575,6 +597,51 @@ def _pick_symbol(node: FileNode, focus: str) -> str:
     return (public or symbols)[0]
 
 
+MAX_DEEP_DIVE_FILES = 8  # 深挖候选最多几个文件
+MAX_SYMBOLS_PER_FILE = 3  # 每个候选文件最多列几个符号
+
+
+def _module_entry(graph: RepoGraph, path: str, in_view: set[str], focus: str) -> dict[str, Any] | None:
+    """全貌里的一个模块：职责描述、重点符号的锚点、在本视图内调用了谁、被谁调用。"""
+
+    node = graph.files[path]
+    anchor = route_anchor(graph, path, _pick_symbol(node, focus))
+    if anchor is None:
+        return None
+    return {
+        "path": path,
+        "role_label": ROLE_LABELS[classify_module_role(graph, path)],
+        "summary": node.summary_hint or f"核心符号：{', '.join(node.defined_symbols[:4]) or anchor.symbol}",
+        "key_symbols": node.defined_symbols[:6],
+        "calls": sorted(dst for dst in graph.out_edges.get(path, {}) if dst in in_view),
+        "called_by": sorted(src for src in graph.in_edges.get(path, {}) if src in in_view),
+        "anchor": anchor.to_dict(),
+    }
+
+
+def _symbol_candidates(graph: RepoGraph, path: str, focus: str) -> list[dict[str, Any]]:
+    """一个文件里值得深挖的符号候选：公开符号，focus 命中的在前，其次被别的文件用得多的，再按行号。"""
+
+    node = graph.files[path]
+    lowered = focus.casefold().strip()
+    public = [sym for sym in node.defined_symbols if not sym.split(".")[-1].startswith("_")]
+
+    def sort_key(sym: str) -> tuple[int, int, int]:
+        hit = bool(lowered) and (sym.casefold() in lowered or lowered in sym.casefold())
+        anchor_line = next((c.start_line for c in node.chunks if c.symbol == sym), 0)
+        return (0 if hit else 1, -node.symbol_usage.get(sym, 0), anchor_line)
+
+    picked: list[dict[str, Any]] = []
+    for symbol in sorted(public, key=sort_key):
+        anchor = route_anchor(graph, path, symbol, strict_symbol=True)
+        if anchor is None:
+            continue
+        picked.append({"symbol": symbol, "used_by_files": node.symbol_usage.get(symbol, 0), "anchor": anchor.to_dict()})
+        if len(picked) >= MAX_SYMBOLS_PER_FILE:
+            break
+    return picked
+
+
 def generate_route(
     root: str | Path,
     *,
@@ -582,11 +649,16 @@ def generate_route(
     focus: str = "",
     level: str = "beginner",
 ) -> dict[str, Any]:
-    """生成一条候选阅读路线（只返回，不保存）。
+    """生成两层候选路线（只返回，不保存）。
 
-    - `goal="overview"`：取架构概览里的前 5–6 个模块；初学者且仓库有 README 时，第一步先读 README。
-    - `goal="feature"` / `"concept"`：按 focus 做 Personalized PageRank，取前 5 个文件。
-    选出的文件再按“调用方在前”排序，每步生成锚点；锚点生成失败的步骤直接丢弃。
+    第一层 `overview`（全貌）：
+    - `goal="overview"`：入口和核心模块（最多 8 个，来自架构概览）。初学者且仓库有 README 时，
+      `read_first` 给出 README，建议先读。
+    - `goal="feature"` / `"concept"`：按 focus 加权的 PageRank 取前 5 个文件，也就是这个功能涉及的那片代码。
+    模块按“调用方在前”排序，附 Mermaid 图。
+
+    第二层 `deep_dive_candidates`（深挖候选）：按同一份 PageRank 取前 `MAX_DEEP_DIVE_FILES` 个
+    源码文件，每个列出至多 `MAX_SYMBOLS_PER_FILE` 个公开符号。宿主模型从中挑 3–5 个值得学的点。
     """
 
     if goal not in GOALS:
@@ -600,50 +672,33 @@ def generate_route(
     graph = build_repo_graph(root)
     seed_weights = compute_seed_weights(graph, focus)
     ranks = graph.pagerank(seed_weights or None)
+    wants_auxiliary = any(kw in focus.casefold() for kw in AUXILIARY_FOCUS_KEYWORDS)
+    candidates = _code_candidates(graph, include_auxiliary=wants_auxiliary)
+    by_rank = sorted(candidates, key=lambda p: (-ranks.get(p, 0.0), -seed_weights.get(p, 0.0), p))
 
+    # 第一层：全貌。
     if goal == "overview":
-        target_count = 6 if level == "beginner" else 5
-        overview = build_architecture_overview(root, max_modules=8)
-        selected = [m["path"] for m in overview["modules"][:target_count]]
-        if level == "beginner" and "README.md" in graph.files and "README.md" not in selected:
-            selected = ["README.md", *selected[: target_count - 1]]
+        overview_paths = [m["path"] for m in build_architecture_overview(root, max_modules=8)["modules"]]
     else:
-        wants_auxiliary = any(kw in focus.casefold() for kw in AUXILIARY_FOCUS_KEYWORDS)
-        candidates = _code_candidates(graph, include_auxiliary=wants_auxiliary)
-        selected = sorted(candidates, key=lambda p: (-ranks.get(p, 0.0), -seed_weights.get(p, 0.0), p))[:5]
+        overview_paths = by_rank[:5]
+    flow = caller_first_order(overview_paths, graph, ranks)
+    in_view = set(flow)
+    modules = [m for m in (_module_entry(graph, p, in_view, focus) for p in flow) if m is not None]
+    read_first = "README.md" if level == "beginner" and "README.md" in graph.files else ""
 
-    # README 不参与依赖排序：初学者路线里它固定是第一步。旧版把它也交给拓扑排序，结果被入口挤到了后面。
-    pinned = [p for p in selected if p == "README.md"]
-    ordered = pinned + caller_first_order([p for p in selected if p not in pinned], graph, ranks)
-    in_route = set(ordered)
-    steps: list[dict[str, Any]] = []
-    for path in ordered:
-        node = graph.files[path]
-        anchor = route_anchor(graph, path, _pick_symbol(node, focus))
-        if anchor is None:
+    # 第二层：深挖候选。
+    deep_dive: list[dict[str, Any]] = []
+    for path in by_rank[:MAX_DEEP_DIVE_FILES]:
+        symbols = _symbol_candidates(graph, path, focus)
+        if not symbols:
             continue
-        role_label = ROLE_LABELS[classify_module_role(graph, path)]
-        callees = [dst for dst in graph.out_edges.get(path, {}) if dst in in_route]
-        callers = [src for src in graph.in_edges.get(path, {}) if src in in_route]
-        if callees:
-            relation = f"它调用了 {', '.join(callees[:3])}"
-        elif callers:
-            relation = f"它被 {', '.join(callers[:3])} 调用"
-        else:
-            relation = "它相对独立"
-        number = len(steps) + 1
-        steps.append(
+        deep_dive.append(
             {
-                "id": f"step-{number}",
-                "title": f"第 {number} 步：{path}（{role_label}）",
-                "concept_key": f"{path}::{anchor.symbol}",
-                "anchor": anchor.to_dict(),
-                "summary": node.summary_hint or f"核心符号：{', '.join(node.defined_symbols[:4]) or anchor.symbol}",
-                "why": f"在依赖图里属于「{role_label}」，{relation}。",
-                "read_guide": (
-                    f"重点读 `{anchor.symbol}`（第 {anchor.start_line}–{anchor.end_line} 行），"
-                    "留意它的输入、它改了什么状态，以及出错时怎么处理。"
-                ),
+                "path": path,
+                "role_label": ROLE_LABELS[classify_module_role(graph, path)],
+                "pagerank": round(ranks.get(path, 0.0), 4),
+                "summary": graph.files[path].summary_hint,
+                "symbols": symbols,
             }
         )
 
@@ -652,8 +707,15 @@ def generate_route(
         "goal": goal,
         "focus": focus,
         "level": level,
-        "summary": f"根据仓库的导入依赖图和{ranking}，排出 {len(steps)} 步阅读路线：调用方在前，被调用方在后。",
-        "mermaid": build_mermaid([s["anchor"]["path"] for s in steps], graph),
         "merkle_hash": graph.merkle_hash,
-        "steps": steps,
+        "summary": (
+            f"全貌：{len(modules)} 个模块，调用方在前、被调用方在后。"
+            f"深挖候选：按{ranking}选出的 {len(deep_dive)} 个文件，请从中挑 3–5 个值得学的点。"
+        ),
+        "overview": {
+            "read_first": read_first,
+            "mermaid": build_mermaid([m["path"] for m in modules], graph),
+            "modules": modules,
+        },
+        "deep_dive_candidates": deep_dive,
     }

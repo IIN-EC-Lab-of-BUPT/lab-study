@@ -11,10 +11,10 @@ import unittest
 from pathlib import Path
 
 from lab_study.chunking import (
-    EvidenceChunk,
+    CodeChunk,
     _PythonChunkBuilder,
     _ast_start,
-    _eligible_corpus,
+    iter_corpus,
     chunk_text,
     compute_content_hash,
 )
@@ -194,6 +194,63 @@ DONE = 2
                 chunks = chunk_text(path, text)
                 self.assertEqual(len(chunks), 1)
                 self.assertEqual((chunks[0].symbol, chunks[0].start_line, chunks[0].end_line), (symbol, 1, 2))
+
+
+    def test_typescript_and_go_split_by_declarations(self):
+        ts = (
+            "import { x } from './x';\n"
+            "export async function load(path: string) {\n"
+            "  if (path) {\n"
+            "    return x(path);\n"
+            "  }\n"
+            "}\n"
+            "export const save = (v: number) => {\n"
+            "  return v; // close } in comment\n"
+            "};\n"
+        )
+        go = "package main\n\nfunc (s *Server) Start(port int) error {\n\treturn nil\n}\n"
+        self.assertEqual(
+            [(c.symbol, c.start_line, c.end_line) for c in chunk_text("app.ts", ts)],
+            [("module", 1, 1), ("load", 2, 6), ("save", 7, 9)],
+        )
+        self.assertEqual(
+            [(c.symbol, c.start_line, c.end_line) for c in chunk_text("server.go", go)],
+            [("module", 1, 2), ("Start", 3, 5)],
+        )
+
+
+class ContentHashTest(unittest.TestCase):
+    def test_ignores_trailing_whitespace_and_outer_blank_lines(self):
+        self.assertEqual(
+            compute_content_hash("def f():\n    return 1\n"),
+            compute_content_hash("\ndef f():   \n    return 1\t\n\n"),
+        )
+        self.assertEqual(len(compute_content_hash("x")), 16)
+
+    def test_changes_when_code_or_indentation_changes(self):
+        base = compute_content_hash("def f():\n    return 1")
+        self.assertNotEqual(base, compute_content_hash("def f():\n    return 2"))
+        self.assertNotEqual(base, compute_content_hash("def f():\n  return 1"))
+
+    def test_chunk_exposes_hash_of_its_content(self):
+        (chunk,) = chunk_text("a.py", "def f():\n    return 1\n")
+        self.assertIsInstance(chunk, CodeChunk)
+        self.assertEqual(chunk.content_hash, compute_content_hash("def f():\n    return 1"))
+
+    def test_chunk_id_is_stable_across_runs(self):
+        source = "def f():\n    return 1\n"
+        self.assertEqual(chunk_text("a.py", source)[0].chunk_id, chunk_text("a.py", source)[0].chunk_id)
+        self.assertNotEqual(chunk_text("a.py", source)[0].chunk_id, chunk_text("b.py", source)[0].chunk_id)
+
+
+class CorpusTest(unittest.TestCase):
+    def test_yields_readable_files_through_workspace_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (root / ".env").write_text("KEY=1\n", encoding="utf-8")
+            (root / "bad.py").write_bytes(b"\xff\xfe not utf-8")
+            self.assertEqual(list(iter_corpus(root)), [("a.py", "x = 1\n")])
 
 
 if __name__ == "__main__":

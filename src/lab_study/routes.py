@@ -1,70 +1,96 @@
-# 文件用途：构建确定性符号依赖图、双模 Personalized PageRank 仓库地图与 Swimm 式防漂移智能锚点。
-"""Deterministic repository dependency graph, Personalized PageRank, and SmartAnchor drift healing."""
+"""阅读路线：按文件之间的导入关系，算出“先读什么、后读什么”。
+
+宿主模型能回答“这个函数做什么”，但面对一个陌生仓库，它不会主动给出一条整体路线。
+本模块用确定性算法排路线，同一份代码每次结果都一样，可测试、可复现。分三步：
+
+1. **建依赖图**（`build_repo_graph`）：每个文件是一个节点。A 导入 B，就连一条 A → B 的边；
+   A 用到了 B 里定义的名字，再连一条较弱的边。只解析 Python，其他文件只做节点、没有边。
+2. **算重要性**（`RepoGraph.pagerank`）：PageRank 的直觉是“被很多文件依赖的文件更核心”。
+   给了 `focus`（学生想学的主题）时，先按关键词给相关文件加权，再算 PageRank，
+   这叫 Personalized PageRank，结果会偏向和主题相关的那片代码。
+3. **排顺序**（`generate_route`）：选出最重要的几个文件，按“调用方在前、被调用方在后”排序：
+   先看入口，知道整体流程，再往下看被调用的底层模块。每一步都经过符号门禁生成锚点。
+
+路线里的标题、“为什么先读”和“阅读抓手”是确定性的模板文字。旧版会再调一次模型润色，
+现在这件事交给宿主模型：MCP 只返回候选路线，不保存。
+
+来源：旧版 `repo_map.py`。新旧对照：
+
+| 新 | 旧 |
+|---|---|
+| `generate_route`（同步函数） | `generate_learning_plan`（异步，内部调用模型润色） |
+| `route_anchor` | `RepoGraph.validate_anchor` |
+| 锚点相关 | 移到 `anchors.py` |
+
+没有迁移的部分：模型润色、`build_compact_symbol_map_hint`（只服务旧问答）、
+`TRAIT_PATTERNS` 仓库特征识别（只服务面试演练，用的是本项目自己的标识符），
+以及 TS/JS 导入解析、Markdown 链接边和前端 `fetch` 边（实验室仓库大部分是 Python）。
+"""
 
 from __future__ import annotations
 
 import ast
 import hashlib
-import json
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from lab_study.anchors import GENERIC_SYMBOLS, SmartAnchor, anchor_from_chunks
+from lab_study.symbols import CodeChunk, chunk_text, compute_content_hash, iter_corpus
+from lab_study.workspace import query_terms
 
-from project_docs import MAX_PROJECT_FILE_SIZE, _read_workspace_text, _workspace_terms
-from repo_search import EvidenceChunk, _eligible_corpus, chunk_text, compute_content_hash
-
-CODE_SUFFIXES = frozenset({".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".rs", ".java", ".cpp", ".c"})
+CODE_SUFFIXES = frozenset({".py", ".pyi"})
 DOC_SUFFIXES = frozenset({".md", ".mdx", ".markdown", ".rst", ".txt"})
+GOALS = ("overview", "feature", "concept")  # 了解全貌 / 追一个功能 / 弄懂一个概念
+LEVELS = ("beginner", "intermediate", "experienced")
 
+# 边的权重：直接导入模块最强，用到对方定义的名字较弱。
+IMPORT_EDGE_WEIGHT = 2.5
+FROM_IMPORT_EDGE_WEIGHT = 3.0
+NAME_REFERENCE_EDGE_WEIGHT = 0.6
 
-@dataclass(frozen=True)
-class SmartAnchor:
-    path: str
-    symbol: str
-    start_line: int
-    end_line: int
-    content_hash: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True)
-class AnchorResolution:
-    anchor: SmartAnchor
-    status: str  # "exact" | "relocated" | "drifted"
-    drifted: bool
-    relocated: bool
-    drift_reason: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            **self.anchor.to_dict(),
-            "anchor_status": self.status,
-            "drifted": self.drifted,
-            "relocated": self.relocated,
-            "drift_reason": self.drift_reason,
-        }
+# 这些目录下的代码默认不进路线，除非学生的 focus 明确提到它们。
+AUXILIARY_DIRECTORIES = frozenset({"experiments", "benchmarks", "benchmark", "examples", "demos", "migrations"})
+AUXILIARY_FOCUS_KEYWORDS = ("experiment", "benchmark", "example", "实验", "评测", "示例")
+DATA_BOUNDARY_TOKENS = ("db", "store", "sqlite", "storage", "database", "dataset", "cache")
 
 
 @dataclass
 class FileNode:
+    """依赖图里的一个文件。"""
+
     path: str
-    language: str
     line_count: int
     file_hash: str
     defined_symbols: list[str]
-    chunks: list[EvidenceChunk]
+    chunks: list[CodeChunk]
     is_entrypoint: bool = False
     summary_hint: str = ""
+    # 顶层符号 → 有多少个别的文件用到了它。选“这一步重点读哪个符号”时用。
+    symbol_usage: dict[str, int] = field(default_factory=dict)
+
+
+def is_test_path(path: str) -> bool:
+    parts = [p.casefold() for p in path.split("/")]
+    name = parts[-1] if parts else ""
+    return (
+        "tests" in parts
+        or "test" in parts
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+        or name == "conftest.py"
+    )
+
+
+def is_auxiliary_path(path: str) -> bool:
+    parts = [p.casefold() for p in path.split("/")[:-1]]
+    return any(seg in AUXILIARY_DIRECTORIES for seg in parts)
 
 
 class RepoGraph:
-    """In-memory directed dependency graph over safe workspace files and symbols."""
+    """仓库的依赖图。`out_edges[a][b]` 是 a → b 的边权，`in_edges` 是反向索引。"""
 
     def __init__(
         self,
@@ -73,70 +99,15 @@ class RepoGraph:
         files: dict[str, FileNode],
         out_edges: dict[str, dict[str, float]],
         in_edges: dict[str, dict[str, float]],
-        traits: dict[str, list[dict[str, Any]]],
     ):
         self.root = root
         self.merkle_hash = merkle_hash
         self.files = files
         self.out_edges = out_edges
         self.in_edges = in_edges
-        self.traits = traits
 
     def has_path(self, path: str) -> bool:
-        normalized = path.replace("\\", "/").strip()
-        return normalized in self.files
-
-    def validate_anchor(
-        self,
-        path: str,
-        symbol: str = "",
-        *,
-        strict_symbol: bool = False,
-    ) -> SmartAnchor | None:
-        """Symbol-table gate: reject any hallucinated path or ungrounded symbol."""
-
-        normalized = str(path or "").replace("\\", "/").strip()
-        node = self.files.get(normalized)
-        if node is None or not node.chunks:
-            return None
-        clean_symbol = str(symbol or "").strip()
-        if clean_symbol:
-            exact = [c for c in node.chunks if c.symbol == clean_symbol]
-            if exact:
-                first, last = exact[0], exact[-1]
-                combined = "\n".join(c.content for c in exact)
-                return SmartAnchor(
-                    path=normalized,
-                    symbol=clean_symbol,
-                    start_line=first.start_line,
-                    end_line=last.end_line,
-                    content_hash=compute_content_hash(combined),
-                )
-            lower_target = clean_symbol.casefold()
-            partial = [
-                c for c in node.chunks
-                if c.symbol.casefold().endswith(f".{lower_target}") or lower_target in c.symbol.casefold()
-            ]
-            if partial and not strict_symbol:
-                chosen = partial[0]
-                return SmartAnchor(
-                    path=normalized,
-                    symbol=chosen.symbol,
-                    start_line=chosen.start_line,
-                    end_line=chosen.end_line,
-                    content_hash=chosen.content_hash,
-                )
-            if strict_symbol:
-                return None
-
-        primary = next((c for c in node.chunks if c.symbol not in {"module", "file", "preamble"}), node.chunks[0])
-        return SmartAnchor(
-            path=normalized,
-            symbol=primary.symbol,
-            start_line=primary.start_line,
-            end_line=primary.end_line,
-            content_hash=primary.content_hash,
-        )
+        return path.replace("\\", "/").strip() in self.files
 
     def pagerank(
         self,
@@ -146,23 +117,25 @@ class RepoGraph:
         max_iter: int = 60,
         tol: float = 1e-7,
     ) -> dict[str, float]:
-        """Run deterministic Personalized PageRank over workspace file nodes."""
+        """确定性的 (Personalized) PageRank，返回每个文件的分数，总和为 1。
+
+        每一轮，每个文件把自己的分数按边权分给它依赖的文件；
+        另有 `1 - damping` 的分数按“先验”重新分配。先验默认偏向源码、偏离测试，
+        给了 `personalization` 时就用它，结果会偏向主题相关的文件。
+        没有出边的文件（不依赖别人）把分数按先验均摊，避免分数“漏掉”。
+        """
 
         nodes = sorted(self.files.keys())
-        n = len(nodes)
-        if n == 0:
+        if not nodes:
             return {}
+        prior = self._default_prior(nodes)
         if personalization:
-            raw_p = {node: max(0.0, float(personalization.get(node, 0.0))) for node in nodes}
-            total_p = sum(raw_p.values())
-            if total_p > 0:
-                p_vec = {node: raw_p[node] / total_p for node in nodes}
-            else:
-                p_vec = self._default_prior(nodes)
-        else:
-            p_vec = self._default_prior(nodes)
+            raw = {node: max(0.0, float(personalization.get(node, 0.0))) for node in nodes}
+            total = sum(raw.values())
+            if total > 0:
+                prior = {node: raw[node] / total for node in nodes}
 
-        ranks = dict(p_vec)
+        ranks = dict(prior)
         out_totals = {node: sum(self.out_edges.get(node, {}).values()) for node in nodes}
 
         for _ in range(max_iter):
@@ -174,9 +147,8 @@ class RepoGraph:
                     denom = out_totals.get(src, 0.0)
                     if denom > 0:
                         inbound += ranks[src] * (weight / denom)
-                next_ranks[target] = (
-                    (1.0 - damping) * p_vec[target]
-                    + damping * (inbound + dangling_mass * p_vec[target])
+                next_ranks[target] = (1.0 - damping) * prior[target] + damping * (
+                    inbound + dangling_mass * prior[target]
                 )
             diff = sum(abs(next_ranks[node] - ranks[node]) for node in nodes)
             ranks = next_ranks
@@ -184,17 +156,19 @@ class RepoGraph:
                 break
         return ranks
 
-    def _default_prior(self, nodes: list[str]) -> dict[str, float]:
+    @staticmethod
+    def _default_prior(nodes: list[str]) -> dict[str, float]:
+        """默认先验：根目录源码 > 子目录源码 > 其他文件 > 文档 > 实验代码 > 测试。"""
+
         weights: dict[str, float] = {}
         for path in nodes:
             suffix = Path(path).suffix.casefold()
-            if self._is_test_path(path):
+            if is_test_path(path):
                 weights[path] = 0.15
-            elif self._is_auxiliary_path(path):
+            elif is_auxiliary_path(path):
                 weights[path] = 0.25
             elif suffix in CODE_SUFFIXES:
-                depth_bonus = 1.25 if "/" not in path else 1.0
-                weights[path] = depth_bonus
+                weights[path] = 1.25 if "/" not in path else 1.0
             elif suffix in DOC_SUFFIXES:
                 weights[path] = 0.35
             else:
@@ -202,32 +176,14 @@ class RepoGraph:
         total = sum(weights.values()) or 1.0
         return {node: weights[node] / total for node in nodes}
 
-    @staticmethod
-    def _is_test_path(path: str) -> bool:
-        parts = [p.casefold() for p in path.split("/")]
-        name = parts[-1] if parts else ""
-        return (
-            "tests" in parts
-            or "test" in parts
-            or "__tests__" in parts
-            or name.startswith("test_")
-            or name.endswith((".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", "_test.py"))
-        )
-
-    @staticmethod
-    def _is_auxiliary_path(path: str) -> bool:
-        parts = [p.casefold() for p in path.split("/")[:-1]]
-        return any(
-            seg in {"experiments", "benchmarks", "benchmark", "examples", "demos", "migrations"}
-            for seg in parts
-        )
-
 
 _GRAPH_CACHE: dict[tuple[str, str], RepoGraph] = {}
-MERKLE_SCHEMA_VERSION = "v2"
+MERKLE_SCHEMA_VERSION = "v3"
 
 
 def compute_workspace_merkle(corpus: list[tuple[str, str]]) -> str:
+    """整个仓库的指纹：所有 (路径, 内容指纹) 排序后再算一次哈希。任何文件变了它就变。"""
+
     hasher = hashlib.sha256(f"{MERKLE_SCHEMA_VERSION}\n".encode("utf-8"))
     for path, content in sorted(corpus, key=lambda item: item[0]):
         file_digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -236,16 +192,16 @@ def compute_workspace_merkle(corpus: list[tuple[str, str]]) -> str:
 
 
 def _extract_summary_hint(path: str, content: str) -> str:
+    """一句话描述文件：优先取 `# 文件用途：` 注释，其次是模块 docstring 首行，再次是开头的 `#` 注释。"""
+
     lines = content.splitlines()
     for line in lines[:12]:
         stripped = line.strip()
         if stripped.startswith("# 文件用途："):
             return stripped.removeprefix("# 文件用途：").strip()[:100]
-    suffix = Path(path).suffix.casefold()
-    if suffix in {".py", ".pyi"}:
+    if Path(path).suffix.casefold() in CODE_SUFFIXES:
         try:
-            tree = ast.parse(content)
-            doc = ast.get_docstring(tree)
+            doc = ast.get_docstring(ast.parse(content))
             if doc:
                 return " ".join(doc.splitlines()[0].split())[:100]
         except SyntaxError:
@@ -254,19 +210,19 @@ def _extract_summary_hint(path: str, content: str) -> str:
         stripped = line.strip()
         if stripped.startswith("# ") and len(stripped) > 2:
             return stripped[2:].strip()[:100]
-        if stripped.startswith("/**") or stripped.startswith("//"):
-            cleaned = stripped.lstrip("/* ").rstrip("*/ ").strip()
-            if cleaned:
-                return cleaned[:100]
     return ""
 
 
 def _resolve_python_module(module_name: str, current_path: str, level: int, known_paths: set[str]) -> str | None:
+    """把 `import a.b` 或 `from ..a import b` 解析成仓库里的文件路径；第三方库返回 None。
+
+    `level` 是相对导入的点数：`from . import x` 为 1，`from .. import x` 为 2。
+    """
+
     current_parts = current_path.split("/")[:-1]
     if level > 0:
-        up = level - 1
-        base_parts = current_parts[: max(0, len(current_parts) - up)]
-        target_parts = [*base_parts, *([p for p in module_name.split(".") if p] if module_name else [])]
+        base_parts = current_parts[: max(0, len(current_parts) - (level - 1))]
+        target_parts = [*base_parts, *[p for p in module_name.split(".") if p]]
     else:
         target_parts = [p for p in module_name.split(".") if p]
     if not target_parts:
@@ -278,62 +234,42 @@ def _resolve_python_module(module_name: str, current_path: str, level: int, know
     return None
 
 
-def _resolve_js_import(specifier: str, current_path: str, known_paths: set[str]) -> str | None:
-    if not specifier.startswith("."):
-        return None
-    base_dir = Path(current_path).parent
-    joined = os.path.normpath(str(base_dir / specifier)).replace("\\", "/")
-    if joined.startswith(".."):
-        return None
-    candidates = [
-        joined,
-        f"{joined}.ts",
-        f"{joined}.tsx",
-        f"{joined}.js",
-        f"{joined}.jsx",
-        f"{joined}/index.ts",
-        f"{joined}/index.tsx",
-        f"{joined}/index.js",
-    ]
-    for cand in candidates:
-        if cand in known_paths:
-            return cand
-    return None
+ENTRYPOINT_CALLS = frozenset({"ArgumentParser", "FastAPI"})
 
 
-TRAIT_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
-    "concurrency": [
-        ("asyncio_lock", re.compile(r"\basyncio\.Lock\b|\bthreading\.RLock\b|\basyncio\.Semaphore\b")),
-        ("thread_offload", re.compile(r"\basyncio\.to_thread\b|\brun_in_executor\b")),
-    ],
-    "persistence": [
-        ("sqlite_wal", re.compile(r"journal_mode\s*=\s*WAL|BEGIN\s+IMMEDIATE", re.IGNORECASE)),
-        ("checkpointer", re.compile(r"\bAsyncSqliteSaver\b|\bcheckpointer\b|\bON\s+DELETE\s+CASCADE\b", re.IGNORECASE)),
-    ],
-    "security": [
-        ("workspace_boundary", re.compile(r"\b_safe_workspace_doc_path\b|\bis_relative_to\b|\bis_symlink\b")),
-        ("loopback_guard", re.compile(r"\bis_loopback\b|\bALLOWED_DOCS\b|\b_ensure_local_api_request\b")),
-    ],
-    "llm_budget": [
-        ("token_budget", re.compile(r"\bRequestBudget\b|\bevidence_budget_tokens\b|\bMAX_RETRIEVAL_ROUNDS\b")),
-        ("tool_choice_guard", re.compile(r'tool_choice\s*=\s*["\']none["\']|\baudit_citations\b')),
-    ],
-    "retrieval_eval": [
-        ("fts5_bm25", re.compile(r"\bUSING\s+fts5\b|\bbm25\s*\(", re.IGNORECASE)),
-        ("dense_embedding", re.compile(r"\bSentenceTransformer\b|\bLongTermMemoryStore\b|\bdedup_threshold\b")),
-    ],
-    "streaming_ui": [
-        ("sse_stream", re.compile(r"text/event-stream|\bStreamingResponse\b|\bevent:\s*node_update\b")),
-        ("react_state", re.compile(r"\buseState\b|\buseEffect\b|\bReactMarkdown\b")),
-    ],
-}
+def _is_main_guard(stmt: ast.stmt) -> bool:
+    """是不是顶层的 `if __name__ == "__main__":`。"""
+
+    if not isinstance(stmt, ast.If) or not isinstance(stmt.test, ast.Compare):
+        return False
+    sides = [stmt.test.left, *stmt.test.comparators]
+    has_name = any(isinstance(x, ast.Name) and x.id == "__name__" for x in sides)
+    has_main = any(isinstance(x, ast.Constant) and x.value == "__main__" for x in sides)
+    return has_name and has_main
+
+
+def _is_entrypoint(tree: ast.Module) -> bool:
+    """入口文件：有顶层 main 守卫，或者调用了 ArgumentParser / FastAPI。
+
+    用语法树判断，不按子串匹配：旧版会把源码里写着 `"__name__ == '__main__'"` 这个字符串的文件误判成入口。
+    """
+
+    if any(_is_main_guard(stmt) for stmt in tree.body):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+            if name in ENTRYPOINT_CALLS:
+                return True
+    return False
 
 
 def build_repo_graph(root: str | Path) -> RepoGraph:
-    """Build or fetch Merkle-cached RepoGraph for a safe workspace root."""
+    """扫描仓库建依赖图。仓库内容没变时直接返回缓存（MCP 服务是常驻进程，缓存能省掉重复解析）。"""
 
     canonical_root = Path(root).resolve()
-    corpus = list(_eligible_corpus(canonical_root))
+    corpus = list(iter_corpus(canonical_root))
     merkle = compute_workspace_merkle(corpus)
     cache_key = (os.path.normcase(str(canonical_root)), merkle)
     cached = _GRAPH_CACHE.get(cache_key)
@@ -342,68 +278,35 @@ def build_repo_graph(root: str | Path) -> RepoGraph:
 
     known_paths = {path for path, _ in corpus}
     files: dict[str, FileNode] = {}
-    symbol_owners: dict[str, list[str]] = {}
-    out_edges: dict[str, dict[str, float]] = {path: {} for path, _ in corpus}
-    in_edges: dict[str, dict[str, float]] = {path: {} for path, _ in corpus}
-    traits: dict[str, list[dict[str, Any]]] = {key: [] for key in TRAIT_PATTERNS}
-
+    symbol_owners: dict[str, list[str]] = {}  # 顶层函数/类名 → 定义它的文件
+    out_edges: dict[str, dict[str, float]] = {path: {} for path in known_paths}
+    in_edges: dict[str, dict[str, float]] = {path: {} for path in known_paths}
     parsed_py: dict[str, ast.Module] = {}
 
+    # 第一遍：建节点，记下每个文件定义了哪些顶层名字。
     for path, content in corpus:
-        suffix = Path(path).suffix.casefold()
         chunks = chunk_text(path, content)
-        defined_symbols = list(
-            dict.fromkeys(
-                c.symbol for c in chunks if c.symbol and c.symbol not in {"module", "file", "preamble", "line"}
-            )
-        )
-        is_entry = False
-        if suffix in {".py", ".pyi"}:
-            if '__name__ == "__main__"' in content or "__name__ == '__main__'" in content:
-                is_entry = True
-            if "FastAPI(" in content or "argparse.ArgumentParser" in content:
-                is_entry = True
+        defined_symbols = list(dict.fromkeys(c.symbol for c in chunks if c.symbol not in GENERIC_SYMBOLS))
+        is_python = Path(path).suffix.casefold() in CODE_SUFFIXES
+        if is_python:
             try:
                 tree = ast.parse(content)
+            except (SyntaxError, ValueError):
+                tree = None
+            if tree is not None:
                 parsed_py[path] = tree
                 for stmt in tree.body:
                     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                         symbol_owners.setdefault(stmt.name, []).append(path)
-            except SyntaxError:
-                pass
-        elif suffix in {".ts", ".tsx", ".js", ".jsx"}:
-            if "createRoot(" in content:
-                is_entry = True
-            for m in re.finditer(r"\bexport\s+(?:default\s+)?(?:function|class|const|type|interface)\s+([A-Za-z0-9_]+)", content):
-                sym = m.group(1)
-                if sym not in defined_symbols:
-                    defined_symbols.append(sym)
-                symbol_owners.setdefault(sym, []).append(path)
-
         files[path] = FileNode(
             path=path,
-            language=suffix.lstrip(".") or "text",
             line_count=len(content.splitlines()),
             file_hash=compute_content_hash(content),
             defined_symbols=defined_symbols[:40],
             chunks=chunks,
-            is_entrypoint=is_entry,
+            is_entrypoint=path in parsed_py and _is_entrypoint(parsed_py[path]),
             summary_hint=_extract_summary_hint(path, content),
         )
-
-        if not RepoGraph._is_test_path(path):
-            for aspect, patterns in TRAIT_PATTERNS.items():
-                for tag, regex in patterns:
-                    match = regex.search(content)
-                    if match:
-                        line_no = content[: match.start()].count("\n") + 1
-                        traits[aspect].append(
-                            {
-                                "tag": tag,
-                                "path": path,
-                                "line": line_no,
-                            }
-                        )
 
     def add_edge(src: str, dst: str, weight: float) -> None:
         if src == dst or src not in files or dst not in files:
@@ -411,363 +314,207 @@ def build_repo_graph(root: str | Path) -> RepoGraph:
         out_edges[src][dst] = out_edges[src].get(dst, 0.0) + weight
         in_edges[dst][src] = in_edges[dst].get(src, 0.0) + weight
 
-    for path, content in corpus:
-        suffix = Path(path).suffix.casefold()
-        if path in parsed_py:
-            tree = parsed_py[path]
-            referenced_names: set[str] = set()
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        resolved = _resolve_python_module(alias.name, path, 0, known_paths)
-                        if resolved:
-                            add_edge(path, resolved, 2.5)
-                elif isinstance(node, ast.ImportFrom):
-                    resolved = _resolve_python_module(node.module or "", path, node.level or 0, known_paths)
+    # 第二遍：按导入语句和名字引用连边。
+    names_used_by: dict[str, set[str]] = {}
+    for path, tree in parsed_py.items():
+        referenced_names: set[str] = set()
+        names_used_by[path] = referenced_names
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    resolved = _resolve_python_module(alias.name, path, 0, known_paths)
                     if resolved:
-                        add_edge(path, resolved, 3.0)
-                    for alias in node.names:
-                        sub_mod = f"{node.module}.{alias.name}" if node.module else alias.name
-                        sub_resolved = _resolve_python_module(sub_mod, path, node.level or 0, known_paths)
-                        if sub_resolved:
-                            add_edge(path, sub_resolved, 3.0)
-                        referenced_names.add(alias.name)
-                elif isinstance(node, ast.Name):
-                    referenced_names.add(node.id)
-                elif isinstance(node, ast.Attribute):
-                    referenced_names.add(node.attr)
-
-            for sym_name in referenced_names:
-                owners = symbol_owners.get(sym_name, [])
-                if 1 <= len(owners) <= 3:
-                    for owner in owners:
-                        add_edge(path, owner, 0.6)
-
-        elif suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs"}:
-            for m in re.finditer(r"""(?:from|import)\s+["'](\.[^"']+)["']""", content):
-                resolved = _resolve_js_import(m.group(1), path, known_paths)
+                        add_edge(path, resolved, IMPORT_EDGE_WEIGHT)
+            elif isinstance(node, ast.ImportFrom):
+                resolved = _resolve_python_module(node.module or "", path, node.level or 0, known_paths)
                 if resolved:
-                    add_edge(path, resolved, 2.5)
-            if "fetch(`/api" in content or 'fetch("/api' in content:
-                if "web_app.py" in files:
-                    add_edge(path, "web_app.py", 2.0)
+                    add_edge(path, resolved, FROM_IMPORT_EDGE_WEIGHT)
+                for alias in node.names:
+                    # `from pkg import mod` 里的 mod 可能本身是一个模块文件。
+                    sub_mod = f"{node.module}.{alias.name}" if node.module else alias.name
+                    sub_resolved = _resolve_python_module(sub_mod, path, node.level or 0, known_paths)
+                    if sub_resolved:
+                        add_edge(path, sub_resolved, FROM_IMPORT_EDGE_WEIGHT)
+                    referenced_names.add(alias.name)
+            elif isinstance(node, ast.Name):
+                referenced_names.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                referenced_names.add(node.attr)
 
-        elif suffix in DOC_SUFFIXES:
-            for m in re.finditer(r"\[[^\]]+\]\(([^)#]+)", content):
-                ref = m.group(1).strip().replace("\\", "/")
-                if ref in known_paths:
-                    add_edge(path, ref, 0.8)
+        # 用到的名字只在 1–3 个文件里定义过才连边；`run`、`main` 这种到处都有的名字不可信。
+        for sym_name in referenced_names:
+            owners = symbol_owners.get(sym_name, [])
+            if 1 <= len(owners) <= 3:
+                for owner in owners:
+                    add_edge(path, owner, NAME_REFERENCE_EDGE_WEIGHT)
 
-    graph = RepoGraph(
-        root=canonical_root,
-        merkle_hash=merkle,
-        files=files,
-        out_edges=out_edges,
-        in_edges=in_edges,
-        traits=traits,
-    )
+    # 统计每个顶层符号被多少个别的文件用到。
+    for name, owners in symbol_owners.items():
+        users = sum(1 for path, names in names_used_by.items() if name in names and path not in owners)
+        for owner in owners:
+            files[owner].symbol_usage[name] = users
+
+    graph = RepoGraph(canonical_root, merkle, files, out_edges, in_edges)
     if len(_GRAPH_CACHE) > 16:
         _GRAPH_CACHE.clear()
     _GRAPH_CACHE[cache_key] = graph
     return graph
 
 
-def resolve_anchor_drift(root: str | Path, anchor: SmartAnchor) -> AnchorResolution:
-    """Swimm-style two-tier SmartAnchor drift check: exact, auto-healed line shift, or drifted."""
+def route_anchor(graph: RepoGraph, path: str, symbol: str = "", *, strict_symbol: bool = False) -> SmartAnchor | None:
+    """符号门禁：路径必须是图里的文件，符号必须在文件里找得到。复用图里已有的分块，不重新读文件。"""
 
-    base = Path(root).resolve()
-    try:
-        content = _read_workspace_text(base, anchor.path, MAX_PROJECT_FILE_SIZE)
-    except (OSError, UnicodeError, ValueError):
-        return AnchorResolution(
-            anchor=anchor,
-            status="drifted",
-            drifted=True,
-            relocated=False,
-            drift_reason="关联源码文件已移除或当前不可读取，建议刷新路线。",
-        )
-
-    chunks = chunk_text(anchor.path, content)
-    if not chunks:
-        return AnchorResolution(
-            anchor=anchor,
-            status="drifted",
-            drifted=True,
-            relocated=False,
-            drift_reason="关联源码文件已为空，建议复核。",
-        )
-
-    symbol_chunks = [c for c in chunks if c.symbol == anchor.symbol] if anchor.symbol else []
-    if symbol_chunks:
-        first, last = symbol_chunks[0], symbol_chunks[-1]
-        combined_hash = compute_content_hash("\n".join(c.content for c in symbol_chunks))
-        if combined_hash == anchor.content_hash:
-            if first.start_line == anchor.start_line and last.end_line == anchor.end_line:
-                return AnchorResolution(anchor=anchor, status="exact", drifted=False, relocated=False)
-            healed = SmartAnchor(
-                path=anchor.path,
-                symbol=anchor.symbol,
-                start_line=first.start_line,
-                end_line=last.end_line,
-                content_hash=combined_hash,
-            )
-            return AnchorResolution(
-                anchor=healed,
-                status="relocated",
-                drifted=False,
-                relocated=True,
-                drift_reason=f"行号已自动重定位至 L{healed.start_line}–L{healed.end_line}",
-            )
-
-        # Single-chunk hash match inside multi-chunk symbol
-        for c in symbol_chunks:
-            if c.content_hash == anchor.content_hash:
-                if c.start_line == anchor.start_line and c.end_line == anchor.end_line:
-                    return AnchorResolution(anchor=anchor, status="exact", drifted=False, relocated=False)
-                healed = SmartAnchor(
-                    path=anchor.path,
-                    symbol=anchor.symbol,
-                    start_line=c.start_line,
-                    end_line=c.end_line,
-                    content_hash=c.content_hash,
-                )
-                return AnchorResolution(
-                    anchor=healed,
-                    status="relocated",
-                    drifted=False,
-                    relocated=True,
-                    drift_reason=f"行号已自动重定位至 L{healed.start_line}–L{healed.end_line}",
-                )
-
-        # Symbol still exists, but its implementation hash changed -> drifted
-        updated_anchor = SmartAnchor(
-            path=anchor.path,
-            symbol=anchor.symbol,
-            start_line=first.start_line,
-            end_line=last.end_line,
-            content_hash=anchor.content_hash,
-        )
-        return AnchorResolution(
-            anchor=updated_anchor,
-            status="drifted",
-            drifted=True,
-            relocated=False,
-            drift_reason="关联符号的源码实现已变更，建议重新核对逻辑。",
-        )
-
-    # Check if the exact content hash moved to another symbol in the same file
-    for c in chunks:
-        if c.content_hash == anchor.content_hash:
-            healed = SmartAnchor(
-                path=anchor.path,
-                symbol=c.symbol,
-                start_line=c.start_line,
-                end_line=c.end_line,
-                content_hash=c.content_hash,
-            )
-            return AnchorResolution(
-                anchor=healed,
-                status="relocated",
-                drifted=False,
-                relocated=True,
-                drift_reason=f"代码块已重定位至 {c.symbol} (L{c.start_line}–L{c.end_line})",
-            )
-
-    return AnchorResolution(
-        anchor=anchor,
-        status="drifted",
-        drifted=True,
-        relocated=False,
-        drift_reason="原关联符号已在源码中重构或移除，建议复核。",
-    )
+    node = graph.files.get(str(path or "").replace("\\", "/").strip())
+    if node is None:
+        return None
+    return anchor_from_chunks(node.path, node.chunks, symbol, strict_symbol=strict_symbol)
 
 
-def _classify_module_role(path: str, node: FileNode, in_deg: int, out_deg: int) -> str:
-    lower = path.casefold()
-    parts = lower.split("/")
-    suffix = Path(path).suffix.casefold()
-    if any(seg in {"frontend", "client", "web-ui", "ui"} for seg in parts[:-1]) or suffix in {
-        ".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss", ".html",
-    }:
-        return "interface"
-    if node.is_entrypoint or (in_deg == 0 and out_deg > 0 and suffix in CODE_SUFFIXES):
+ROLE_LABELS = {
+    "entrypoint": "入口",
+    "core_hub": "核心枢纽",
+    "data_boundary": "数据与存储",
+    "domain_module": "支撑模块",
+    "docs": "项目说明",
+}
+
+
+def classify_module_role(graph: RepoGraph, path: str) -> str:
+    """按位置给模块贴一个角色标签，用于路线标题和架构图。"""
+
+    if Path(path).suffix.casefold() in DOC_SUFFIXES:
+        return "docs"
+    node = graph.files[path]
+    in_deg = len(graph.in_edges.get(path, {}))
+    out_deg = len(graph.out_edges.get(path, {}))
+    if node.is_entrypoint or (in_deg == 0 and out_deg > 0 and Path(path).suffix.casefold() in CODE_SUFFIXES):
         return "entrypoint"
-    if any(tok in lower for tok in ("memory", "db", "store", "sqlite", "repo_search", "docs")):
+    name_parts = re.split(r"[/_.\-]", path.casefold())
+    if any(tok in name_parts for tok in DATA_BOUNDARY_TOKENS):
         return "data_boundary"
     if in_deg >= 2:
         return "core_hub"
     return "domain_module"
 
 
-ROLE_LABELS = {
-    "entrypoint": "系统入口与调度层",
-    "core_hub": "核心枢纽模块",
-    "data_boundary": "检索、存储与安全边界",
-    "interface": "前端交互层",
-    "domain_module": "领域支撑模块",
-}
+def build_mermaid(paths: list[str], graph: RepoGraph) -> str:
+    """画一张只含选中文件的 Mermaid 流程图，最多 14 条最重的边。"""
 
-
-def _mermaid_safe_id(index: int) -> str:
-    return f"M{index}"
-
-
-def _build_shallow_mermaid(selected_paths: list[str], graph: RepoGraph, roles: dict[str, str]) -> str:
-    id_map = {path: _mermaid_safe_id(i + 1) for i, path in enumerate(selected_paths)}
+    id_map = {path: f"M{i + 1}" for i, path in enumerate(paths)}
     lines = ["flowchart TD"]
-    for path in selected_paths:
-        nid = id_map[path]
-        role_tag = ROLE_LABELS.get(roles.get(path, "domain_module"), "模块")
-        safe_label = f"{path} · {role_tag}".replace('"', "'")
-        lines.append(f'    {nid}["{safe_label}"]')
-
-    edge_pairs: list[tuple[float, str, str]] = []
-    selected_set = set(selected_paths)
-    for src in selected_paths:
-        for dst, weight in graph.out_edges.get(src, {}).items():
-            if dst in selected_set and src != dst:
-                edge_pairs.append((weight, src, dst))
-    edge_pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
-    for _, src, dst in edge_pairs[:14]:
+    for path in paths:
+        label = f"{path} · {ROLE_LABELS[classify_module_role(graph, path)]}".replace('"', "'")
+        lines.append(f'    {id_map[path]}["{label}"]')
+    selected = set(paths)
+    edges = sorted(
+        (
+            (weight, src, dst)
+            for src in paths
+            for dst, weight in graph.out_edges.get(src, {}).items()
+            if dst in selected
+        ),
+        key=lambda item: (-item[0], item[1], item[2]),
+    )
+    for _, src, dst in edges[:14]:
         lines.append(f"    {id_map[src]} --> {id_map[dst]}")
     return "\n".join(lines)
 
 
+def _code_candidates(graph: RepoGraph, *, include_auxiliary: bool) -> list[str]:
+    """候选文件：非测试的 Python 源码；主代码少于 3 个时放宽到实验目录，再不行就全部文件。"""
+
+    primary = [
+        p for p in graph.files
+        if not is_test_path(p) and not is_auxiliary_path(p) and Path(p).suffix.casefold() in CODE_SUFFIXES
+    ]
+    if len(primary) >= 3 and not include_auxiliary:
+        return primary
+    all_code = [p for p in graph.files if not is_test_path(p) and Path(p).suffix.casefold() in CODE_SUFFIXES]
+    return all_code or primary or list(graph.files)
+
+
 def build_architecture_overview(root: str | Path, *, max_modules: int = 8) -> dict[str, Any]:
-    """Generate a zero-hallucination global architecture overview via unbiased PageRank."""
+    """仓库全貌：最多 3 个入口，再按 PageRank 补足核心模块，附 Mermaid 图。"""
 
     graph = build_repo_graph(root)
     ranks = graph.pagerank()
-    primary_code = [
-        path for path in graph.files
-        if not RepoGraph._is_test_path(path)
-        and not RepoGraph._is_auxiliary_path(path)
-        and Path(path).suffix.casefold() in CODE_SUFFIXES
-    ]
-    non_test_code = [
-        path for path in graph.files
-        if not RepoGraph._is_test_path(path) and Path(path).suffix.casefold() in CODE_SUFFIXES
-    ]
-    candidate_pool = (
-        primary_code
-        if len(primary_code) >= min(4, max_modules)
-        else non_test_code
-        if non_test_code
-        else [path for path in graph.files if not RepoGraph._is_test_path(path)]
-        or list(graph.files.keys())
-    )
-
-    roles: dict[str, str] = {}
-    for path in candidate_pool:
-        in_d = len(graph.in_edges.get(path, {}))
-        out_d = len(graph.out_edges.get(path, {}))
-        roles[path] = _classify_module_role(path, graph.files[path], in_d, out_d)
+    candidates = _code_candidates(graph, include_auxiliary=False)
+    roles = {path: classify_module_role(graph, path) for path in candidates}
 
     entrypoints = sorted(
-        [p for p in candidate_pool if roles[p] == "entrypoint"],
+        (p for p in candidates if roles[p] == "entrypoint"),
         key=lambda p: (-len(graph.out_edges.get(p, {})), -ranks.get(p, 0.0), p),
     )
     hubs = sorted(
-        [p for p in candidate_pool if p not in entrypoints],
+        (p for p in candidates if roles[p] != "entrypoint"),
         key=lambda p: (-ranks.get(p, 0.0), -len(graph.in_edges.get(p, {})), p),
     )
-
-    selected: list[str] = []
-    for p in entrypoints[:3]:
-        if len(selected) < max_modules:
-            selected.append(p)
-    for p in hubs:
-        if len(selected) >= max_modules:
-            break
-        if p not in selected:
-            selected.append(p)
+    selected = (entrypoints[:3] + hubs)[:max_modules]
 
     modules: list[dict[str, Any]] = []
     for path in selected:
-        fnode = graph.files[path]
-        anchor = graph.validate_anchor(path)
+        anchor = route_anchor(graph, path)
         if anchor is None:
             continue
-        in_d = len(graph.in_edges.get(path, {}))
-        out_d = len(graph.out_edges.get(path, {}))
-        role = roles[path]
+        node = graph.files[path]
         modules.append(
             {
-                "id": path,
                 "path": path,
-                "role": role,
-                "role_label": ROLE_LABELS.get(role, "核心模块"),
+                "role": roles[path],
+                "role_label": ROLE_LABELS[roles[path]],
                 "pagerank": round(ranks.get(path, 0.0), 4),
-                "in_degree": in_d,
-                "out_degree": out_d,
-                "line_count": fnode.line_count,
-                "key_symbols": fnode.defined_symbols[:6],
-                "summary": fnode.summary_hint or f"包含 {', '.join(fnode.defined_symbols[:3]) or '模块逻辑'}",
+                "in_degree": len(graph.in_edges.get(path, {})),
+                "out_degree": len(graph.out_edges.get(path, {})),
+                "line_count": node.line_count,
+                "key_symbols": node.defined_symbols[:6],
+                "summary": node.summary_hint or f"包含 {', '.join(node.defined_symbols[:3]) or '模块逻辑'}",
                 "anchor": anchor.to_dict(),
             }
         )
-
-    mermaid = _build_shallow_mermaid([m["path"] for m in modules], graph, roles)
-    detected_traits = {k: v[:4] for k, v in graph.traits.items() if v}
 
     return {
         "merkle_hash": graph.merkle_hash,
         "total_files": len(graph.files),
         "entrypoints": [m["path"] for m in modules if m["role"] == "entrypoint"],
         "modules": modules,
-        "mermaid": mermaid,
-        "detected_traits": detected_traits,
+        "mermaid": build_mermaid([m["path"] for m in modules], graph),
     }
 
 
-def build_compact_symbol_map_hint(root: str | Path, *, max_files: int = 12) -> tuple[str, bool]:
-    """Return a compact zero-hallucination module & symbol directory for LLM code retrieval."""
+def compute_seed_weights(graph: RepoGraph, focus: str) -> dict[str, float]:
+    """把学生的 focus 变成 Personalized PageRank 的初始权重。
 
-    overview = build_architecture_overview(root, max_modules=max_files)
-    graph = build_repo_graph(root)
-    has_source_code = any(
-        Path(p).suffix.casefold() in CODE_SUFFIXES for p in graph.files
-    )
-    modules = overview.get("modules") or []
-    if not modules:
-        return "", has_source_code
+    路径、符号名、文件描述里命中关键词，每次计 2.5 分；都没命中时，再看文件前几块代码，每次 1 分。
+    """
 
-    lines = ["当前仓库核心源码模块与符号导航（检索或读取代码时请优先定位以下真实路径与英文标识符）："]
-    for mod in modules[:max_files]:
-        syms = ", ".join(mod.get("key_symbols", [])[:6]) or "module"
-        lines.append(f"- {mod['path']} [{mod['role_label']}]: {syms}")
-    return "\n".join(lines), has_source_code
-
-
-def compute_seed_weights(graph: RepoGraph, query_text: str) -> dict[str, float]:
-    """Compute Personalized PageRank seed bias from a topic query or JD description."""
-
-    clean = " ".join(str(query_text or "").split()).strip()
+    clean = " ".join(str(focus or "").split())
     if not clean:
         return {}
     try:
-        terms = _workspace_terms(clean[:200])
+        terms = query_terms(clean[:200])
     except ValueError:
-        terms = [t.casefold() for t in re.findall(r"[A-Za-z0-9_]+", clean)]
-    if not terms:
         return {}
 
     weights: dict[str, float] = {}
-    for path, fnode in graph.files.items():
-        if RepoGraph._is_test_path(path):
+    for path, node in graph.files.items():
+        if is_test_path(path):
             continue
-        haystack = f"{path} {' '.join(fnode.defined_symbols)} {fnode.summary_hint}".casefold()
+        haystack = f"{path} {' '.join(node.defined_symbols)} {node.summary_hint}".casefold()
         score = sum(haystack.count(term) * 2.5 for term in terms)
         if score == 0:
-            body_sample = "\n".join(c.content[:400] for c in fnode.chunks[:4]).casefold()
+            body_sample = "\n".join(c.content[:400] for c in node.chunks[:4]).casefold()
             score = sum(body_sample.count(term) * 1.0 for term in terms)
         if score > 0:
             weights[path] = score
     return weights
 
 
-def _topological_learning_order(paths: list[str], graph: RepoGraph, ranks: dict[str, float]) -> list[str]:
-    """Order selected modules from entrypoint / high-caller down to foundational callees."""
+def caller_first_order(paths: list[str], graph: RepoGraph, ranks: dict[str, float]) -> list[str]:
+    """拓扑排序：调用方在前、被调用方在后。
+
+    每轮从“没有被剩余文件依赖”的文件里挑一个：入口优先，其次依赖别人多的，再次 PageRank 高的。
+    遇到循环导入（大家都被依赖）时，就在剩余文件里按同样规则挑一个，打破循环。
+    """
 
     subset = set(paths)
     in_deg = {p: 0 for p in paths}
@@ -781,17 +528,8 @@ def _topological_learning_order(paths: list[str], graph: RepoGraph, ranks: dict[
     ordered: list[str] = []
     remaining = set(paths)
     while remaining:
-        ready = [p for p in remaining if in_deg[p] == 0]
-        if not ready:
-            ready = list(remaining)
-        ready.sort(
-            key=lambda p: (
-                0 if graph.files[p].is_entrypoint else 1,
-                -len(adj[p]),
-                -ranks.get(p, 0.0),
-                p,
-            )
-        )
+        ready = [p for p in remaining if in_deg[p] == 0] or list(remaining)
+        ready.sort(key=lambda p: (0 if graph.files[p].is_entrypoint else 1, -len(adj[p]), -ranks.get(p, 0.0), p))
         chosen = ready[0]
         ordered.append(chosen)
         remaining.remove(chosen)
@@ -801,173 +539,112 @@ def _topological_learning_order(paths: list[str], graph: RepoGraph, ranks: dict[
     return ordered
 
 
-async def generate_learning_plan(
+def _pick_symbol(node: FileNode, focus: str) -> str:
+    """一步里重点读哪个符号，按顺序选：
+
+    1. 和 focus 互相包含的符号（学生点名要学的）；
+    2. 入口文件里的 `main`；
+    3. 被别的文件用得最多的公开符号（不以 `_` 开头）；
+    4. 文件里第一个公开符号，再不行就第一个符号。
+    """
+
+    symbols = node.defined_symbols
+    if not symbols:
+        return ""
+    lowered = focus.casefold().strip()
+    if lowered:
+        for symbol in symbols:
+            if symbol.casefold() in lowered or lowered in symbol.casefold():
+                return symbol
+    if node.is_entrypoint and "main" in symbols:
+        return "main"
+    public = [sym for sym in symbols if not sym.split(".")[-1].startswith("_")]
+    used = [sym for sym in public if node.symbol_usage.get(sym, 0) > 0]
+    if used:
+        # max 遇到并列时取第一个，也就是文件里靠前的那个，结果是确定的。
+        return max(used, key=lambda sym: node.symbol_usage[sym])
+    return (public or symbols)[0]
+
+
+def generate_route(
     root: str | Path,
     *,
-    goal_type: str = "overview",  # "overview" | "feature" | "concept"
-    focus_topic: str = "",
-    background_level: str = "beginner",  # "beginner" | "intermediate" | "experienced"
-    llm: Any = None,
+    goal: str = "overview",
+    focus: str = "",
+    level: str = "beginner",
 ) -> dict[str, Any]:
-    """Generate a Personalized PageRank + Symbol-Table-Gated CodeTour learning plan."""
+    """生成一条候选阅读路线（只返回，不保存）。
+
+    - `goal="overview"`：取架构概览里的前 5–6 个模块；初学者且仓库有 README 时，第一步先读 README。
+    - `goal="feature"` / `"concept"`：按 focus 做 Personalized PageRank，取前 5 个文件。
+    选出的文件再按“调用方在前”排序，每步生成锚点；锚点生成失败的步骤直接丢弃。
+    """
+
+    if goal not in GOALS:
+        raise ValueError(f"goal 只能是 {', '.join(GOALS)}。")
+    if level not in LEVELS:
+        raise ValueError(f"level 只能是 {', '.join(LEVELS)}。")
+    focus = str(focus or "").strip()
+    if goal != "overview" and not focus:
+        raise ValueError("goal 为 feature 或 concept 时必须提供 focus。")
 
     graph = build_repo_graph(root)
-    overview = build_architecture_overview(root, max_modules=8)
+    seed_weights = compute_seed_weights(graph, focus)
+    ranks = graph.pagerank(seed_weights or None)
 
-    seed_weights = compute_seed_weights(graph, focus_topic) if focus_topic.strip() else {}
-    ranks = graph.pagerank(seed_weights if seed_weights else None)
-
-    primary_code_paths = [
-        p for p in graph.files
-        if not RepoGraph._is_test_path(p)
-        and not RepoGraph._is_auxiliary_path(p)
-        and Path(p).suffix.casefold() in CODE_SUFFIXES
-    ]
-    all_code_paths = [
-        p for p in graph.files
-        if not RepoGraph._is_test_path(p) and Path(p).suffix.casefold() in CODE_SUFFIXES
-    ] or list(graph.files.keys())
-
-    # 除非用户明确输入实验/评测相关词，否则默认导览优先聚焦主工程模块
-    wants_auxiliary = any(
-        kw in focus_topic.casefold()
-        for kw in ("experiment", "swe_qa", "benchmark", "实验", "评测", "rag")
-    )
-    code_paths = (
-        all_code_paths
-        if wants_auxiliary or len(primary_code_paths) < 3
-        else primary_code_paths
-    )
-
-    ranked_paths = sorted(
-        code_paths,
-        key=lambda p: (-ranks.get(p, 0.0), -seed_weights.get(p, 0.0), p),
-    )
-
-    if goal_type == "overview":
-        target_count = 6 if background_level == "beginner" else 5
-        selected_paths = [m["path"] for m in overview["modules"][:target_count]]
+    if goal == "overview":
+        target_count = 6 if level == "beginner" else 5
+        overview = build_architecture_overview(root, max_modules=8)
+        selected = [m["path"] for m in overview["modules"][:target_count]]
+        if level == "beginner" and "README.md" in graph.files and "README.md" not in selected:
+            selected = ["README.md", *selected[: target_count - 1]]
     else:
-        target_count = 5
-        selected_paths = ranked_paths[:target_count]
+        wants_auxiliary = any(kw in focus.casefold() for kw in AUXILIARY_FOCUS_KEYWORDS)
+        candidates = _code_candidates(graph, include_auxiliary=wants_auxiliary)
+        selected = sorted(candidates, key=lambda p: (-ranks.get(p, 0.0), -seed_weights.get(p, 0.0), p))[:5]
 
-    if background_level == "beginner" and "README.md" in graph.files and goal_type == "overview":
-        if "README.md" not in selected_paths:
-            selected_paths = ["README.md", *selected_paths[: target_count - 1]]
-
-    ordered_paths = _topological_learning_order(selected_paths, graph, ranks)
-    roles = {
-        p: _classify_module_role(
-            p, graph.files[p], len(graph.in_edges.get(p, {})), len(graph.out_edges.get(p, {}))
-        )
-        for p in ordered_paths
-    }
-    plan_mermaid = _build_shallow_mermaid(ordered_paths, graph, roles)
-
+    # README 不参与依赖排序：初学者路线里它固定是第一步。旧版把它也交给拓扑排序，结果被入口挤到了后面。
+    pinned = [p for p in selected if p == "README.md"]
+    ordered = pinned + caller_first_order([p for p in selected if p not in pinned], graph, ranks)
+    in_route = set(ordered)
     steps: list[dict[str, Any]] = []
-    for index, path in enumerate(ordered_paths):
-        fnode = graph.files[path]
-        best_symbol = ""
-        if focus_topic.strip() and fnode.defined_symbols:
-            q_lower = focus_topic.casefold()
-            matched_sym = next((s for s in fnode.defined_symbols if s.casefold() in q_lower or q_lower in s.casefold()), "")
-            best_symbol = matched_sym or fnode.defined_symbols[0]
-        elif fnode.defined_symbols:
-            best_symbol = fnode.defined_symbols[0]
-
-        anchor = graph.validate_anchor(path, best_symbol)
+    for path in ordered:
+        node = graph.files[path]
+        anchor = route_anchor(graph, path, _pick_symbol(node, focus))
         if anchor is None:
             continue
-
-        role_label = ROLE_LABELS.get(roles[path], "核心模块")
-        callees = [dst for dst in graph.out_edges.get(path, {}) if dst in set(ordered_paths)]
-        callers = [src for src in graph.in_edges.get(path, {}) if src in set(ordered_paths)]
-        relation_desc = ""
+        role_label = ROLE_LABELS[classify_module_role(graph, path)]
+        callees = [dst for dst in graph.out_edges.get(path, {}) if dst in in_route]
+        callers = [src for src in graph.in_edges.get(path, {}) if src in in_route]
         if callees:
-            relation_desc = f"向下调用 {', '.join(callees[:3])}"
+            relation = f"它调用了 {', '.join(callees[:3])}"
         elif callers:
-            relation_desc = f"承接自 {', '.join(callers[:3])} 的调用"
+            relation = f"它被 {', '.join(callers[:3])} 调用"
         else:
-            relation_desc = "提供独立支撑能力"
-
-        concept_key = f"{path}::{anchor.symbol}" if anchor.symbol else path
+            relation = "它相对独立"
+        number = len(steps) + 1
         steps.append(
             {
-                "step_order": index + 1,
-                "title": f"第 {index + 1} 站：{path}（{role_label}）",
-                "concept_key": concept_key,
-                "summary": fnode.summary_hint or f"核心符号：{', '.join(fnode.defined_symbols[:4]) or anchor.symbol}",
-                "why_it_matters": f"该文件在仓库图中处于「{role_label}」位置，{relation_desc}。",
-                "read_guide": (
-                    f"重点阅读 `{anchor.symbol}`（第 {anchor.start_line}–{anchor.end_line} 行），"
-                    f"留意它的输入参数、状态读写边界以及异常分支。"
-                ),
+                "id": f"step-{number}",
+                "title": f"第 {number} 步：{path}（{role_label}）",
+                "concept_key": f"{path}::{anchor.symbol}",
                 "anchor": anchor.to_dict(),
+                "summary": node.summary_hint or f"核心符号：{', '.join(node.defined_symbols[:4]) or anchor.symbol}",
+                "why": f"在依赖图里属于「{role_label}」，{relation}。",
+                "read_guide": (
+                    f"重点读 `{anchor.symbol}`（第 {anchor.start_line}–{anchor.end_line} 行），"
+                    "留意它的输入、它改了什么状态，以及出错时怎么处理。"
+                ),
             }
         )
 
-    plan_summary = (
-        f"基于仓库静态符号依赖图与 {'焦点 Personalized PageRank' if seed_weights else '全局中心度排序'}，"
-        f"已为你生成 {len(steps)} 步可验证代码导览路线。"
-    )
-
-    if llm is not None and steps:
-        try:
-            prompt_payload = {
-                "goal_type": goal_type,
-                "focus_topic": focus_topic,
-                "background_level": background_level,
-                "steps": [
-                    {
-                        "step_order": s["step_order"],
-                        "path": s["anchor"]["path"],
-                        "symbol": s["anchor"]["symbol"],
-                        "hint": s["summary"],
-                    }
-                    for s in steps
-                ],
-            }
-            resp = await llm.ainvoke(
-                [
-                    SystemMessage(
-                        "你是资深架构导师。根据给定的确定性代码路径与符号（严禁修改 path 或 symbol），"
-                        "输出严格 JSON：{\"summary\": \"路线导语\", \"steps\": [{\"step_order\": 1, \"title\": \"简明标题\", "
-                        "\"why_it_matters\": \"为什么先看这里\", \"read_guide\": \"阅读抓手\"}]}。"
-                    ),
-                    HumanMessage(json.dumps(prompt_payload, ensure_ascii=False)),
-                ]
-            )
-            raw = getattr(resp, "content", "")
-            if isinstance(raw, str):
-                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE | re.DOTALL)
-                parsed = json.loads(cleaned)
-                if isinstance(parsed, dict):
-                    if isinstance(parsed.get("summary"), str) and parsed["summary"].strip():
-                        plan_summary = parsed["summary"].strip()[:300]
-                    by_order = {
-                        int(item["step_order"]): item
-                        for item in (parsed.get("steps") or [])
-                        if isinstance(item, dict) and isinstance(item.get("step_order"), int)
-                    }
-                    for step in steps:
-                        enriched = by_order.get(step["step_order"])
-                        if enriched:
-                            if isinstance(enriched.get("title"), str) and enriched["title"].strip():
-                                step["title"] = enriched["title"].strip()[:80]
-                            if isinstance(enriched.get("why_it_matters"), str) and enriched["why_it_matters"].strip():
-                                step["why_it_matters"] = enriched["why_it_matters"].strip()[:240]
-                            if isinstance(enriched.get("read_guide"), str) and enriched["read_guide"].strip():
-                                step["read_guide"] = enriched["read_guide"].strip()[:240]
-        except Exception:
-            # 保持确定性静态图谱生成的零幻觉导览文案
-            pass
-
+    ranking = "按 focus 加权的 PageRank" if seed_weights else "全局 PageRank"
     return {
-        "goal_type": goal_type,
-        "focus_topic": focus_topic.strip(),
-        "background_level": background_level,
-        "summary": plan_summary,
-        "mermaid_diagram": plan_mermaid,
+        "goal": goal,
+        "focus": focus,
+        "level": level,
+        "summary": f"根据仓库的导入依赖图和{ranking}，排出 {len(steps)} 步阅读路线：调用方在前，被调用方在后。",
+        "mermaid": build_mermaid([s["anchor"]["path"] for s in steps], graph),
         "merkle_hash": graph.merkle_hash,
         "steps": steps,
     }

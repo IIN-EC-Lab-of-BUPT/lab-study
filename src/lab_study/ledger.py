@@ -393,6 +393,19 @@ class Ledger:
             route = db.execute("SELECT * FROM routes WHERE repo_id = ? AND active = 1", (repo_id,)).fetchone()
             return self._route_view(db, route, Path(root)) if route else None
 
+    def get_step(self, repo_id: str, step_id: str) -> dict[str, Any]:
+        """按 `step_id` 取路线的一步（只认这个仓库的路线），用于“按路线步骤出题”。"""
+
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT route_steps.* FROM route_steps JOIN routes USING (route_id) WHERE step_id = ? AND repo_id = ?",
+                (step_id, repo_id),
+            ).fetchone()
+        if row is None:
+            raise ValueError(f"这个仓库的路线里没有步骤 {step_id}。")
+        return {"step_id": row["step_id"], "title": row["title"], "layer": row["layer"],
+                "concept_key": row["concept_key"], **_anchor_from_row(row).to_dict()}
+
     def list_routes(self, repo_id: str, root: str | Path) -> list[dict[str, Any]]:
         """所有个人路线（当前路线在前），每条带进度和漂移步数，不带步骤明细。"""
 

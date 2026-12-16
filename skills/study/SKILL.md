@@ -224,7 +224,7 @@ lab-study 的 MCP 服务靠 uv 启动。工具不可用时，先运行 `uv --ver
 | 开场读进度 | `study_status` |
 | 排路线 | `generate_route`：`overview` 是第一层全貌，`deep_dive_candidates` 是第二层候选；挑完深挖点、学生认可后 `save_route` |
 | 出题 | `start_check`：传入学生选的档位 `tier`（1–3）和题型；把你读代码后写出的评分标准作为 `rubric` 传入（第 3 档必须传）；返回的评分标准不展示给学生。诊断里的 `suggest_next_tier` 告诉你下一档该问第几档 |
-| 给线索 | `get_hint`：它决定还能给几级 |
+| 给线索 | `get_hint`：它决定还能给几级；两级用完学生仍要答案时用 `reveal_answer` |
 | 记录回答 | `record_attempt`：它决定还能不能追问；它要求问题后反馈时就问 |
 | 题后反馈 | `record_feedback` |
 | 查和改掌握情况 | `get_mastery`，学生认为记错了时用 `override_mastery` |

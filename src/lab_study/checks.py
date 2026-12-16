@@ -1,54 +1,114 @@
-# 文件用途：实现前置隐藏 Rubric 的有界费曼验证 LangGraph 状态机与结构化缺口诊断。
-"""Pre-grounded Hidden Rubric Feynman verification subgraph with bounded probing."""
+"""费曼检验：出题、给线索、有界追问、得出结论。
+
+一道检验题（`Check`）的生命周期：
+
+```text
+出题（锁定隐藏评分标准）
+  → 学生卡住：next_hint，最多 2 级线索
+  → 学生仍坚持要答案：reveal_answer，本题记为待复核
+  → 学生回答：submit
+       回答含糊且还有追问次数 → 返回追问问题（最多 2 轮）
+       否则 → 得出结论：分数、讲对的点、遗漏的点、混淆的概念
+```
+
+**评分由宿主模型做，规则由本模块守。** 宿主模型读学生的回答，对照评分标准给出
+分数、是否含糊、追问问题等（`verdict`）。本模块不判断回答好坏，只强制执行三条规则：
+追问最多 2 轮、线索最多 2 级、要过答案的题最高 3 分且记为待复核。
+这几条写在 skill 里模型也可能不遵守，所以放在服务端兜底。
+
+**隐藏评分标准（`HiddenRubric`）在出题时就锁定**，之后不再改。这样评分标准来自
+出题时看到的真实代码，而不是看了学生回答之后再编。评分标准有两个来源：
+
+1. 宿主模型读代码后写的（`normalize_rubric` 校验后使用），这是主路径；
+2. 没给时用确定性基线（`baseline_check`）：从语法树里提取调用和异常信号，结合依赖图的上下游模块生成。
+
+宿主模型给的评分标准会过一道简单规则：“必须讲到的点”不能只是一个变量名、行号或数字，
+因为这类题只考记忆，检验不出是否真懂。
+
+宿主模型没给评分结果时，`offline_verdict` 按关键词命中和回答长度粗略打分，只作兜底。
+
+来源：旧版 `learning_engine.py`。新旧对照：
+
+| 新 | 旧 |
+|---|---|
+| `baseline_check` | `generate_step_challenge`（异步，内部调用模型润色题目） |
+| `Check.next_hint` / `Check.submit` | `build_practice_turn_graph` 的两个 LangGraph 节点 |
+| `offline_verdict` | 评分节点里“没有模型时”的分支 |
+| `MAX_PROBES` | `MAX_PRACTICE_PROBES` |
+| `Check.reveal_answer`、`normalize_rubric` | （新增） |
+
+旧版的两次模型调用（出题润色、评分）删掉了，改由宿主模型完成；两个节点的 LangGraph 图
+改成了 `Check` 上的普通方法，状态用 `to_dict` / `from_dict` 存进账本。
+"""
 
 from __future__ import annotations
 
 import ast
-import json
 import re
-from typing import Any, Literal, TypedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, TypedDict
 
-from langchain_core.messages import HumanMessage, SystemMessage
-from langgraph.graph import END, START, StateGraph
+from lab_study.anchors import SmartAnchor, validate_anchor
+from lab_study.routes import build_repo_graph
+from lab_study.workspace import read_snippet
 
-from project_docs import read_workspace_snippet
-from repo_map import SmartAnchor, build_repo_graph
-from repo_search import compute_content_hash
+MAX_PROBES = 2  # 每题最多追问几轮
+MAX_HINTS = 2  # 每题最多几级线索
+MASTERY_SCORE = 4  # 4 分及以上记为已掌握
+REVEALED_SCORE_CAP = 3  # 要过答案的题最高几分
 
-MAX_PRACTICE_PROBES = 2
-QUESTION_TYPES = ("explain_causality", "predict_next", "locate_responsibility")
+QUESTION_TYPES = {
+    "explain_causality": "讲清因果",
+    "predict_next": "预测下游",
+    "locate_responsibility": "划分职责",
+    "change_impact": "改动影响",
+    "concept_in_project": "概念落地",
+    "trace_flow": "全流程追踪",
+}
+
+# 回答里出现这些词，说明学生自己也不确定。
+VAGUE_MARKERS = ("不确定", "好像", "大概", "猜", "不知道")
+# 这些调用太常见，不能当作“关键协作步骤”。
+TRIVIAL_CALLS = frozenset({"str", "int", "len", "list", "dict", "set", "bool", "print", "isinstance", "super", "range"})
 
 
 class HiddenRubric(TypedDict):
+    """隐藏评分标准，学生看不到。"""
+
     target_anchor: dict[str, Any]
-    must_cover_points: list[str]
-    key_terms: list[str]
-    common_misconceptions: list[dict[str, str]]
-    progressive_hints: list[str]
+    must_cover_points: list[str]  # 必须讲到的点，1–4 条
+    key_terms: list[str]  # 关键词，离线兜底评分用
+    common_misconceptions: list[dict[str, str]]  # [{"pair": "A vs B", "clarification": "怎么区分"}]
+    progressive_hints: list[str]  # 两级线索：先指方向，再指到具体几行
 
 
-class PracticeTurnState(TypedDict, total=False):
-    action: Literal["hint", "answer"]
-    question_prompt: str
-    hidden_rubric: HiddenRubric
-    conversation: list[dict[str, str]]
-    user_answer: str
-    hint_level_used: int
-    probe_count: int
-    max_probes: int
-    outcome_kind: Literal["hint", "probe", "evaluated"]
-    hint_text: str
-    probe_question: str
-    diagnosis: dict[str, Any]
+class CheckClosedError(ValueError):
+    """题目已经得出结论，不能再给线索或作答。"""
 
 
-def _extract_code_signals(snippet: str, symbol: str) -> tuple[list[str], list[str]]:
-    """Extract deterministic identifiers, calls, and control branches from source snippet."""
+# ---------------------------------------------------------------------------
+# 出题
+# ---------------------------------------------------------------------------
+
+
+def extract_code_signals(snippet: str, symbol: str) -> tuple[list[str], list[str]]:
+    """从代码片段里提取两类信号：调用了哪些函数（最多 5 个），有哪些保护机制（最多 3 个）。
+
+    片段解析失败时（比如只截了函数的一半），退回用正则找 `名字(`。
+    """
 
     calls: list[str] = []
-    returns_or_raises: list[str] = []
+    guards: list[str] = []
     try:
         tree = ast.parse(snippet)
+    except SyntaxError:
+        # 截出来的片段常常缩进不完整，先去掉公共缩进再试一次。
+        try:
+            tree = ast.parse(_dedent(snippet))
+        except SyntaxError:
+            tree = None
+    if tree is not None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Name):
@@ -56,376 +116,373 @@ def _extract_code_signals(snippet: str, symbol: str) -> tuple[list[str], list[st
                 elif isinstance(node.func, ast.Attribute):
                     calls.append(node.func.attr)
             elif isinstance(node, ast.Raise):
-                returns_or_raises.append("异常边界拦截")
-            elif isinstance(node, ast.With) or isinstance(node, ast.AsyncWith):
-                returns_or_raises.append("上下文/锁资源托管")
-    except SyntaxError:
-        for tok in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]{3,})\s*\(", snippet):
-            if tok not in {"function", "if", "for", "while", "switch", "catch", "return"}:
-                calls.append(tok)
-
-    filtered_calls = [
-        c for c in dict.fromkeys(calls)
-        if c not in {"str", "int", "len", "list", "dict", "set", "bool", "print", "isinstance", symbol.split(".")[-1]}
-    ]
-    return filtered_calls[:5], list(dict.fromkeys(returns_or_raises))[:3]
-
-
-def _parse_json_object(raw: str) -> dict[str, Any] | None:
-    clean = raw.strip()
-    fenced = re.sub(r"^```(?:json)?\s*|\s*```$", "", clean, flags=re.IGNORECASE | re.DOTALL).strip()
-    for candidate in (clean, fenced):
-        if not candidate.startswith("{"):
-            continue
-        try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            continue
-    return None
-
-
-async def generate_step_challenge(
-    root: str,
-    step: dict[str, Any],
-    *,
-    question_type: str = "explain_causality",
-    llm: Any = None,
-) -> dict[str, Any]:
-    """Read real target source lines and lock a server-side HiddenRubric before showing the question."""
-
-    qtype = question_type if question_type in QUESTION_TYPES else "explain_causality"
-    path = str(step["path"])
-    symbol = str(step.get("symbol") or "module")
-    start_line = int(step.get("start_line") or 1)
-    end_line = int(step.get("end_line") or max(start_line, 40))
-
-    snippet_info = read_workspace_snippet(root, path, start_line=start_line, end_line=end_line)
-    snippet_text = str(snippet_info["content"])
-    actual_start = int(snippet_info["start_line"])
-    actual_end = int(snippet_info["end_line"])
-    current_hash = compute_content_hash(snippet_text)
-
-    repo_graph = build_repo_graph(root)
-    callees = list(repo_graph.out_edges.get(path, {}).keys())[:3]
-    callers = list(repo_graph.in_edges.get(path, {}).keys())[:3]
-    code_calls, control_traits = _extract_code_signals(snippet_text, symbol)
-
-    anchor = SmartAnchor(
-        path=path,
-        symbol=symbol,
-        start_line=actual_start,
-        end_line=actual_end,
-        content_hash=current_hash,
-    )
-
-    # Deterministic baseline prompt & HiddenRubric grounded in actual AST/source
-    if qtype == "predict_next":
-        prompt_text = (
-            f"不翻看后续文件，请根据 `{path}` 中 `{symbol}`（L{actual_start}–L{actual_end}）的实现，"
-            f"预测当它完成核心处理后，数据或状态会流向哪个下游函数/存储层？如果中途遇到异常输入会怎样处理？"
-        )
-    elif qtype == "locate_responsibility":
-        prompt_text = (
-            f"假设线上需要修改与 `{symbol}` 相关的状态或边界校验逻辑，哪些职责属于 `{path}` 本身，"
-            f"哪些职责被委托给了它调用的外部模块（如 {', '.join(callees[:2]) or '下游依赖'}）？请用自己的话划清边界。"
-        )
+                guards.append("异常边界")
+            elif isinstance(node, ast.Try):
+                guards.append("异常捕获")
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                guards.append("上下文管理（锁、文件、连接）")
     else:
-        prompt_text = (
-            f"请合上代码提示，不用生僻术语，用自己的话讲清楚 `{path}` 中的 `{symbol}` "
-            f"（L{actual_start}–L{actual_end}）接收什么输入、做了哪步关键转换或校验，以及为什么这样设计？"
-        )
+        for token in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]{3,})\s*\(", snippet):
+            calls.append(token)
 
-    must_cover = [
-        f"说明 `{symbol}` 在 `{path}`（L{actual_start}–L{actual_end}）中的核心输入与职责定位",
-    ]
-    if code_calls:
-        must_cover.append(f"提及关键内部调用或协作步骤（如 {', '.join(code_calls[:3])}）")
+    own_name = symbol.split(".")[-1]
+    filtered = [c for c in dict.fromkeys(calls) if c not in TRIVIAL_CALLS and c != own_name]
+    return filtered[:5], list(dict.fromkeys(guards))[:3]
+
+
+def _dedent(snippet: str) -> str:
+    lines = snippet.splitlines()
+    indents = [len(line) - len(line.lstrip()) for line in lines if line.strip()]
+    cut = min(indents, default=0)
+    return "\n".join(line[cut:] for line in lines)
+
+
+def _baseline_prompt(question_type: str, anchor: SmartAnchor, callers: list[str], callees: list[str],
+                     calls: list[str], guards: list[str]) -> str:
+    where = f"`{anchor.path}` 中的 `{anchor.symbol}`（第 {anchor.start_line}–{anchor.end_line} 行）"
+    downstream = "、".join(callees[:2]) or "下游依赖"
+    upstream = "、".join(callers[:2]) or "调用方"
+    if question_type == "predict_next":
+        return f"不看后续代码，根据{where}的实现，预测它处理完之后，数据或状态会流向哪里？遇到异常输入会怎样？"
+    if question_type == "locate_responsibility":
+        return f"如果要修改和{where}相关的逻辑，哪些职责属于它自己，哪些委托给了 {downstream}？请用自己的话划清边界。"
+    if question_type == "change_impact":
+        return f"假设要改变{where}的行为，需要跟着改哪几处？{upstream} 要不要改？哪一处最容易漏改，为什么？"
+    if question_type == "concept_in_project":
+        mechanism = "、".join(guards) or "、".join(calls[:2]) or "它用到的工程机制"
+        return f"{where}用了哪些机制来保证正确性（比如 {mechanism}）？为什么需要它们？去掉或换一种做法会怎样？"
+    if question_type == "trace_flow":
+        return f"从 {upstream} 调用{where}开始，数据依次经过哪几步，最后流到哪里（比如 {downstream}）？每一步做了什么？"
+    return f"合上代码，用自己的话讲清{where}接收什么输入、做了哪步关键处理，以及为什么这样设计。"
+
+
+def baseline_check(root: str | Path, path: str, symbol: str, question_type: str = "explain_causality") -> "Check":
+    """用确定性规则出一道题：先过符号门禁，再读真实代码，生成题目和评分标准。"""
+
+    if question_type not in QUESTION_TYPES:
+        raise ValueError(f"question_type 只能是 {', '.join(QUESTION_TYPES)}。")
+    anchor = validate_anchor(root, path, symbol, strict_symbol=True)
+    if anchor is None:
+        raise ValueError(f"符号门禁：仓库里找不到 `{path}` 中的 `{symbol}`。")
+
+    snippet = str(read_snippet(root, anchor.path, start_line=anchor.start_line, end_line=anchor.end_line)["content"])
+    graph = build_repo_graph(root)
+    callees = sorted(graph.out_edges.get(anchor.path, {}))[:3]
+    callers = sorted(graph.in_edges.get(anchor.path, {}))[:3]
+    calls, guards = extract_code_signals(snippet, anchor.symbol)
+
+    must_cover = [f"说明 `{anchor.symbol}` 的输入是什么、在 `{anchor.path}` 里负责什么"]
+    if calls:
+        must_cover.append(f"讲出关键的协作步骤（比如 {', '.join(calls[:3])}）分别起什么作用")
     if callees:
-        must_cover.append(f"区分当前文件与下游模块（{', '.join(callees[:2])}）的职责边界")
-    elif control_traits:
-        must_cover.append(f"说明代码中的 {', '.join(control_traits)} 保护机制")
+        must_cover.append(f"分清 `{anchor.path}` 自己做的事和交给 {', '.join(callees[:2])} 做的事")
+    elif guards:
+        must_cover.append(f"说明 {', '.join(guards)} 在这里防的是什么问题")
 
-    preview_lines = [ln.strip() for ln in snippet_text.splitlines() if ln.strip()][:4]
-    hint_1 = (
-        f"线索 1（模块与符号定位）：关注 `{path}` 的 `{symbol}`，"
-        f"{'它与 ' + ', '.join(callees[:2]) + ' 有直接协作' if callees else '留意其中的核心调用 ' + ', '.join(code_calls[:2])}。"
-    )
-    hint_2 = (
-        f"线索 2（关键源码片段 L{actual_start}–L{min(actual_end, actual_start + 12)}）："
-        f"回看这几行实现：`{' / '.join(preview_lines[:3])[:160]}`，思考它修改或返回了什么状态。"
-    )
-
-    misconceptions = [
-        {
-            "pair": f"{path} 当前职责 vs {' / '.join(callees[:2]) if callees else (' / '.join(callers[:2]) if callers else '外层调用方职责')}",
-            "clarification": f"`{symbol}` 只负责本层处理与边界守卫，不应把上下游模块的状态职责混为一谈。",
-        }
-    ]
-
-    key_terms = [
-        t for t in dict.fromkeys([symbol.split(".")[-1], *code_calls[:4], *[Path_p.split("/")[-1].split(".")[0] for Path_p in callees[:2]]])
-        if t and len(t) >= 2
-    ]
-
-    if llm is not None:
-        try:
-            resp = await llm.ainvoke(
-                [
-                    SystemMessage(
-                        "你是苏格拉底式代码导师。请严格基于提供的真实源码块生成一道检验真实理解的问题与服务端隐藏评分标准。"
-                        "只输出严格 JSON：{"
-                        "\"prompt\": \"展示给学习者的题干（要求不看提示复述因果/预测下游/划清模块职责）\", "
-                        "\"must_cover_points\": [\"得分要点1\", \"得分要点2\", \"得分要点3\"], "
-                        "\"key_terms\": [\"关键词1\", \"关键词2\"], "
-                        "\"common_misconceptions\": [{\"pair\": \"概念A vs 概念B\", \"clarification\": \"区分说明\"}], "
-                        "\"progressive_hints\": [\"线索1：只提示责任模块或函数名，不剧透答案\", \"线索2：提示局部关键代码位置与变量，不直接给答案\"]"
-                        "}。"
-                    ),
-                    HumanMessage(
-                        json.dumps(
-                            {
-                                "question_type": qtype,
-                                "path": path,
-                                "symbol": symbol,
-                                "lines": f"{actual_start}-{actual_end}",
-                                "callees": callees,
-                                "callers": callers,
-                                "source_snippet": snippet_text[:2600],
-                            },
-                            ensure_ascii=False,
-                        )
-                    ),
-                ]
-            )
-            parsed = _parse_json_object(str(getattr(resp, "content", "")))
-            if parsed:
-                if isinstance(parsed.get("prompt"), str) and parsed["prompt"].strip():
-                    prompt_text = parsed["prompt"].strip()[:500]
-                if isinstance(parsed.get("must_cover_points"), list):
-                    pts = [str(x).strip() for x in parsed["must_cover_points"] if str(x).strip()]
-                    if pts:
-                        must_cover = pts[:4]
-                if isinstance(parsed.get("key_terms"), list):
-                    kts = [str(x).strip() for x in parsed["key_terms"] if str(x).strip()]
-                    if kts:
-                        key_terms = kts[:8]
-                if isinstance(parsed.get("common_misconceptions"), list):
-                    mcs = [
-                        {
-                            "pair": str(m.get("pair") or "").strip(),
-                            "clarification": str(m.get("clarification") or "").strip(),
-                        }
-                        for m in parsed["common_misconceptions"]
-                        if isinstance(m, dict) and str(m.get("pair") or "").strip()
-                    ]
-                    if mcs:
-                        misconceptions = mcs[:3]
-                if isinstance(parsed.get("progressive_hints"), list) and len(parsed["progressive_hints"]) >= 2:
-                    h1 = str(parsed["progressive_hints"][0]).strip()
-                    h2 = str(parsed["progressive_hints"][1]).strip()
-                    if h1 and h2:
-                        hint_1, hint_2 = h1[:260], h2[:300]
-        except Exception:
-            pass
-
-    hidden_rubric: HiddenRubric = {
+    preview = [line.strip() for line in snippet.splitlines() if line.strip()][:3]
+    hint_target = f"它和 {', '.join(callees[:2])} 直接协作" if callees else f"留意其中的调用 {', '.join(calls[:2]) or '和返回值'}"
+    rubric: HiddenRubric = {
         "target_anchor": anchor.to_dict(),
         "must_cover_points": must_cover,
-        "key_terms": key_terms,
-        "common_misconceptions": misconceptions,
-        "progressive_hints": [hint_1, hint_2],
+        "key_terms": [t for t in dict.fromkeys([anchor.symbol.split(".")[-1], *calls[:4],
+                                                *(Path(p).stem for p in callees[:2])]) if len(t) >= 2],
+        "common_misconceptions": [
+            {
+                "pair": f"{anchor.path} 自己的职责 vs {' / '.join(callees[:2] or callers[:2]) or '调用方的职责'}",
+                "clarification": f"`{anchor.symbol}` 只负责本层的处理和边界检查，不要把上下游模块的职责混进来。",
+            }
+        ],
+        "progressive_hints": [
+            f"线索 1：看 `{anchor.path}` 的 `{anchor.symbol}`，{hint_target}。",
+            f"线索 2：回看第 {anchor.start_line}–{min(anchor.end_line, anchor.start_line + 12)} 行："
+            f"`{' / '.join(preview)[:160]}`，想想它改了什么状态、返回了什么。",
+        ],
     }
+    return Check(
+        question_type=question_type,
+        prompt=_baseline_prompt(question_type, anchor, callers, callees, calls, guards),
+        anchor=anchor,
+        rubric=rubric,
+    )
+
+
+_IDENTIFIER = re.compile(r"^[A-Za-z_][\w.]*(\(\))?$")
+_LINE_REFERENCE = re.compile(r"^(第|L)?\s*\d+(\s*[-–~]\s*(第|L)?\s*\d+)?\s*行?$", re.IGNORECASE)
+_NUMBER = re.compile(r"^[-+]?\d+(\.\d+)?%?$")
+
+
+def trivial_point_reason(point: str) -> str:
+    """判断一条“必须讲到的点”是不是细节题；是就返回原因，不是返回空字符串。"""
+
+    core = point.strip().strip("`'\"“”‘’。.，, ")
+    if len(core) < 4:
+        return "太短，说不清要讲什么"
+    if _IDENTIFIER.match(core):
+        return "只是一个标识符"
+    if _LINE_REFERENCE.match(core):
+        return "只是行号"
+    if _NUMBER.match(core):
+        return "只是一个数值"
+    return ""
+
+
+def _clean_list(value: Any, limit: int) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()][:limit]
+
+
+def _clean_pairs(value: Any, limit: int) -> list[dict[str, str]]:
+    if not isinstance(value, list):
+        return []
+    pairs = [
+        {"pair": str(item.get("pair") or "").strip(), "clarification": str(item.get("clarification") or "").strip()}
+        for item in value
+        if isinstance(item, Mapping) and str(item.get("pair") or "").strip()
+    ]
+    return pairs[:limit]
+
+
+def normalize_rubric(raw: Mapping[str, Any], fallback: HiddenRubric) -> HiddenRubric:
+    """校验宿主模型写的评分标准；缺的部分用基线补上，锚点永远以服务端为准。
+
+    “必须讲到的点”只要有一条是细节题就整体拒绝，让模型重写，而不是悄悄删掉。
+    """
+
+    points = _clean_list(raw.get("must_cover_points"), 4)
+    if not points:
+        raise ValueError("评分标准至少要有 1 条 must_cover_points。")
+    rejected = [f"「{p}」{reason}" for p in points if (reason := trivial_point_reason(p))]
+    if rejected:
+        raise ValueError(
+            "这些必须讲到的点只考记忆、检验不出是否真懂：" + "；".join(rejected)
+            + "。请改写成职责、数据流向、设计原因或失败边界。"
+        )
+    hints = _clean_list(raw.get("progressive_hints"), MAX_HINTS)
+    return {
+        "target_anchor": fallback["target_anchor"],
+        "must_cover_points": points,
+        "key_terms": _clean_list(raw.get("key_terms"), 8) or fallback["key_terms"],
+        "common_misconceptions": _clean_pairs(raw.get("common_misconceptions"), 3) or fallback["common_misconceptions"],
+        "progressive_hints": hints if len(hints) == MAX_HINTS else fallback["progressive_hints"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 评分结果
+# ---------------------------------------------------------------------------
+
+
+def parse_verdict(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """校验宿主模型给出的评分结果。分数必须是 1–5 的整数，其余字段缺省为空。"""
+
+    score = raw.get("score")
+    if type(score) is not int or not 1 <= score <= 5:
+        raise ValueError("verdict.score 必须是 1–5 的整数。")
+    return {
+        "score": score,
+        "ambiguous": bool(raw.get("ambiguous")),
+        "probe_question": str(raw.get("probe_question") or "").strip(),
+        "strengths": _clean_list(raw.get("strengths"), 4),
+        "missing_points": _clean_list(raw.get("missing_points"), 4),
+        "confused_concepts": _clean_pairs(raw.get("confused_concepts"), 3),
+        "next_action": str(raw.get("next_action") or "").strip(),
+    }
+
+
+def offline_verdict(rubric: HiddenRubric, answer_text: str) -> dict[str, Any]:
+    """没有模型评分时的兜底：按关键词命中数和回答长度粗略打分。只能区分“答了”和“没答”，不能代替模型。"""
+
+    anchor = rubric["target_anchor"]
+    key_terms = rubric.get("key_terms") or []
+    must_cover = rubric.get("must_cover_points") or []
+    text = answer_text.strip()
+    matched = [t for t in key_terms if t.casefold() in text.casefold()]
+    vague = any(marker in text for marker in VAGUE_MARKERS)
+
+    if len(text) < 18 or (not matched and len(text) < 45):
+        ambiguous, score = True, 2
+    elif vague and len(matched) < max(1, len(key_terms) // 2):
+        ambiguous, score = True, 3
+    else:
+        ambiguous = False
+        coverage = len(matched) / max(1, min(3, len(key_terms)))
+        if coverage >= 0.66 and len(text) >= 35:
+            score = 5 if len(text) >= 65 else 4
+        elif coverage >= 0.33 or len(text) >= 35:
+            score = 3
+        else:
+            score = 2
 
     return {
-        "question_type": qtype,
-        "prompt": prompt_text,
-        "anchor": anchor.to_dict(),
-        "hidden_rubric": hidden_rubric,
+        "score": score,
+        "ambiguous": ambiguous,
+        "probe_question": (
+            f"你提到了一部分方向，但还没讲清 `{anchor['symbol']}` 处理完输入之后，"
+            "到底更新了哪一层数据，或者返回了什么？"
+        ),
+        "strengths": [f"提到了核心要素：{', '.join(matched[:3])}"] if matched else [],
+        "missing_points": must_cover[1:] if score >= MASTERY_SCORE else list(must_cover),
+        "confused_concepts": list(rubric.get("common_misconceptions") or []) if score < MASTERY_SCORE else [],
+        "next_action": "",
     }
 
 
-def build_practice_turn_graph(llm: Any = None):
-    """Compile the bounded Feynman verification StateGraph (hint -> probe <= 2 -> gap diagnosis)."""
+# ---------------------------------------------------------------------------
+# 一道题的状态
+# ---------------------------------------------------------------------------
 
-    def route_entry(state: PracticeTurnState) -> Literal["deliver_hint", "evaluate_submission"]:
-        return "deliver_hint" if state.get("action") == "hint" else "evaluate_submission"
 
-    def deliver_hint_node(state: PracticeTurnState) -> dict[str, Any]:
-        rubric = state["hidden_rubric"]
-        hints = rubric.get("progressive_hints") or []
-        current_level = int(state.get("hint_level_used", 0))
-        next_level = min(len(hints), current_level + 1)
-        chosen_hint = (
-            hints[next_level - 1]
-            if next_level >= 1 and hints
-            else "请回看右侧高亮的目标函数入参与返回值边界。"
-        )
+@dataclass
+class Check:
+    """一道检验题和它的进行状态。`status`：`open` 待作答，`probing` 追问中，`evaluated` 已出结论。"""
+
+    question_type: str
+    prompt: str
+    anchor: SmartAnchor
+    rubric: HiddenRubric
+    hint_level_used: int = 0
+    probe_count: int = 0
+    answer_revealed: bool = False
+    status: str = "open"
+    conversation: list[dict[str, str]] = field(default_factory=list)
+    diagnosis: dict[str, Any] | None = None
+
+    def _ensure_open(self) -> None:
+        if self.status == "evaluated":
+            raise CheckClosedError("这道题已经得出结论，请出一道新题。")
+
+    def next_hint(self) -> dict[str, Any]:
+        """给下一级线索。两级都用完后拒绝，提示改用 reveal_answer。"""
+
+        self._ensure_open()
+        hints = self.rubric.get("progressive_hints") or []
+        if self.hint_level_used >= min(MAX_HINTS, len(hints)):
+            raise ValueError("两级线索已经用完。学生仍坚持要答案时调用 reveal_answer，本题会记为待复核。")
+        self.hint_level_used += 1
         return {
-            "hint_level_used": next_level,
-            "outcome_kind": "hint",
-            "hint_text": chosen_hint,
+            "hint": hints[self.hint_level_used - 1],
+            "level": self.hint_level_used,
+            "hints_left": min(MAX_HINTS, len(hints)) - self.hint_level_used,
         }
 
-    async def evaluate_submission_node(state: PracticeTurnState) -> dict[str, Any]:
-        rubric = state["hidden_rubric"]
-        user_answer = str(state.get("user_answer") or "").strip()
-        conversation = list(state.get("conversation") or [])
-        probe_count = int(state.get("probe_count", 0))
-        max_probes = min(MAX_PRACTICE_PROBES, int(state.get("max_probes", MAX_PRACTICE_PROBES)))
-        anchor = rubric["target_anchor"]
-        must_cover = rubric.get("must_cover_points") or []
-        key_terms = rubric.get("key_terms") or []
-        misconceptions = rubric.get("common_misconceptions") or []
+    def reveal_answer(self) -> dict[str, Any]:
+        """学生坚持要答案：返回必须讲到的点，并把本题标记为“要过答案”。"""
 
-        combined_user_text = " ".join(
-            [*(turn["content"] for turn in conversation if turn.get("role") == "user"), user_answer]
-        )
+        self._ensure_open()
+        self.answer_revealed = True
+        return {
+            "must_cover_points": list(self.rubric["must_cover_points"]),
+            "note": f"已给出答案要点。学生复述后仍会出结论，但最高 {REVEALED_SCORE_CAP} 分，记为待复核。",
+        }
 
-        llm_result: dict[str, Any] | None = None
-        if llm is not None:
-            try:
-                resp = await llm.ainvoke(
-                    [
-                        SystemMessage(
-                            "你是严格且诚实的代码理解评估器。对照隐藏评分标准评估学习者回答，严禁在追问中直接泄露标准答案。"
-                            "输出严格 JSON：{"
-                            "\"ambiguous\": true或false（仅当回答有部分合理想法但关键因果含糊时为true）, "
-                            "\"probe_question\": \"若需要追问，给出1句针对性追问（不剧透答案）\", "
-                            "\"score\": 1到5的整数, "
-                            "\"strengths\": [\"讲对的具体点\"], "
-                            "\"missing_points\": [\"遗漏的关键点\"], "
-                            "\"confused_concepts\": [{\"pair\": \"混淆概念A vs 概念B\", \"clarification\": \"结合源码的澄清\"}], "
-                            "\"next_action\": \"具体回看建议\""
-                            "}。"
-                        ),
-                        HumanMessage(
-                            json.dumps(
-                                {
-                                    "question": state.get("question_prompt", ""),
-                                    "hidden_rubric": rubric,
-                                    "history": conversation,
-                                    "latest_user_answer": user_answer,
-                                    "probe_count": probe_count,
-                                    "max_probes": max_probes,
-                                },
-                                ensure_ascii=False,
-                            )
-                        ),
-                    ]
-                )
-                llm_result = _parse_json_object(str(getattr(resp, "content", "")))
-            except Exception:
-                llm_result = None
+    def submit(self, answer: str, verdict: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """提交一次回答。`verdict` 是宿主模型的评分；不给就用离线兜底评分。
 
-        if llm_result is not None:
-            is_ambiguous = bool(llm_result.get("ambiguous"))
-            probe_q = str(llm_result.get("probe_question") or "").strip()
-            raw_score = llm_result.get("score")
-            score = max(1, min(5, int(raw_score))) if isinstance(raw_score, int) else 3
-            strengths = [str(x).strip() for x in (llm_result.get("strengths") or []) if str(x).strip()][:4]
-            missing_pts = [str(x).strip() for x in (llm_result.get("missing_points") or []) if str(x).strip()][:4]
-            confusions = [
-                {
-                    "pair": str(c.get("pair") or "").strip(),
-                    "clarification": str(c.get("clarification") or "").strip(),
-                }
-                for c in (llm_result.get("confused_concepts") or [])
-                if isinstance(c, dict) and str(c.get("pair") or "").strip()
-            ][:3]
-            next_action = str(llm_result.get("next_action") or "").strip()
+        返回 `{"kind": "probe", ...}`（还要追问）或 `{"kind": "evaluated", "diagnosis": ...}`（出结论）。
+        """
+
+        self._ensure_open()
+        answer = str(answer or "").strip()
+        if not answer:
+            raise ValueError("answer 不能为空。学生说“不知道”也请原样传入。")
+        if verdict is None:
+            earlier = " ".join(turn["content"] for turn in self.conversation if turn["role"] == "user")
+            result = offline_verdict(self.rubric, f"{earlier} {answer}")
         else:
-            # Deterministic offline rubric evaluation
-            folded = combined_user_text.casefold()
-            matched_terms = [t for t in key_terms if t.casefold() in folded]
-            char_len = len(combined_user_text.strip())
-            vague_markers = any(tok in combined_user_text for tok in ("不确定", "好像", "大概", "猜", "不知道"))
+            result = parse_verdict(verdict)
 
-            if char_len < 18 or (len(matched_terms) == 0 and char_len < 45):
-                is_ambiguous = True
-                score = 2
-            elif vague_markers and len(matched_terms) < max(1, len(key_terms) // 2):
-                is_ambiguous = True
-                score = 3
-            else:
-                is_ambiguous = False
-                coverage_ratio = len(matched_terms) / max(1, min(3, len(key_terms)))
-                if coverage_ratio >= 0.66 and char_len >= 35:
-                    score = 5 if char_len >= 65 else 4
-                elif coverage_ratio >= 0.33 or char_len >= 35:
-                    score = 3
-                else:
-                    score = 2
-
-            strengths = (
-                [f"准确提到了核心要素：{', '.join(matched_terms[:3])}"]
-                if matched_terms
-                else ["尝试用自己的语言梳理了模块执行脉络"]
-            )
-            missing_pts = must_cover[1:] if score >= 4 else must_cover
-            confusions = misconceptions if score < 4 else []
-            probe_q = (
-                f"你的回答提到了部分方向，但还没讲清 `{anchor['symbol']}` 的具体触发条件或下游状态去向："
-                f"当它处理完输入后，究竟更新了哪一层数据或返回了什么结构？"
-            )
-            next_action = (
-                f"回看 `{anchor['path']}` 第 {anchor['start_line']}–{anchor['end_line']} 行 `{anchor['symbol']}`，"
-                f"重点核对：{must_cover[0]}"
-            )
-
-        # Enforce strict bounded probing cap (never exceed MAX_PRACTICE_PROBES = 2)
-        if is_ambiguous and probe_count < max_probes and probe_q:
-            updated_conv = [
-                *conversation,
-                {"role": "user", "content": user_answer},
-                {"role": "assistant", "content": probe_q},
+        # 规则 1：含糊就追问，但最多 MAX_PROBES 轮，满了必须出结论。
+        if result["ambiguous"] and result["probe_question"] and self.probe_count < MAX_PROBES:
+            self.probe_count += 1
+            self.status = "probing"
+            self.conversation += [
+                {"role": "user", "content": answer},
+                {"role": "assistant", "content": result["probe_question"]},
             ]
-            return {
-                "conversation": updated_conv,
-                "probe_count": probe_count + 1,
-                "outcome_kind": "probe",
-                "probe_question": probe_q,
-            }
+            return {"kind": "probe", "probe_question": result["probe_question"], "probes_left": MAX_PROBES - self.probe_count}
 
-        mastery_status = "mastered" if score >= 4 else "needs_review"
-        if not strengths:
-            strengths = ["给出了可核查的因果描述"] if score >= 4 else ["完成了本步主动复述尝试"]
-        if score < 4 and not confusions and misconceptions:
-            confusions = misconceptions[:1]
-        if not next_action:
-            next_action = (
-                f"已掌握 `{anchor['symbol']}` 核心职责，可继续下一站导览。"
-                if score >= 4
-                else f"建议回看 `{anchor['path']}` L{anchor['start_line']}–L{anchor['end_line']} 后再做一次复述。"
-            )
-
-        diagnosis = {
+        # 规则 2：要过答案的题最高 REVEALED_SCORE_CAP 分。
+        score = min(result["score"], REVEALED_SCORE_CAP) if self.answer_revealed else result["score"]
+        mastered = score >= MASTERY_SCORE
+        self.conversation.append({"role": "user", "content": answer})
+        self.status = "evaluated"
+        self.diagnosis = {
             "score": score,
             "max_score": 5,
-            "mastery_status": mastery_status,
-            "strengths": strengths,
-            "missing_points": missing_pts,
-            "confused_concepts": confusions,
-            "next_action": next_action,
-            "review_anchor": anchor,
-            "probes_used": probe_count,
+            "mastery_status": "mastered" if mastered else "needs_review",
+            "strengths": result["strengths"] or (["讲出了可核对的因果关系"] if mastered else ["完成了一次主动复述"]),
+            "missing_points": result["missing_points"],
+            "confused_concepts": result["confused_concepts"]
+            or ([] if mastered else list(self.rubric.get("common_misconceptions") or [])[:1]),
+            "next_action": result["next_action"] or self._default_next_action(mastered),
+            "review_anchor": self.anchor.to_dict(),
+            "probes_used": self.probe_count,
+            "hints_used": self.hint_level_used,
+            "answer_revealed": self.answer_revealed,
         }
-        updated_conv = [*conversation, {"role": "user", "content": user_answer}]
+        return {"kind": "evaluated", "diagnosis": self.diagnosis}
+
+    def _default_next_action(self, mastered: bool) -> str:
+        a = self.anchor
+        if mastered:
+            return f"`{a.symbol}` 的核心职责已经讲清，可以继续下一步。"
+        return f"回看 `{a.path}` 第 {a.start_line}–{a.end_line} 行的 `{a.symbol}`，再复述一次。"
+
+    def public_view(self) -> dict[str, Any]:
+        """可以展示给学生的部分：题型、题目和代码位置，不含评分标准。"""
+
         return {
-            "conversation": updated_conv,
-            "outcome_kind": "evaluated",
-            "diagnosis": diagnosis,
+            "question_type": self.question_type,
+            "question_label": QUESTION_TYPES[self.question_type],
+            "prompt": self.prompt,
+            "anchor": self.anchor.to_dict(),
         }
 
-    builder = StateGraph(PracticeTurnState)
-    builder.add_node("deliver_hint", deliver_hint_node)
-    builder.add_node("evaluate_submission", evaluate_submission_node)
-    builder.add_conditional_edges(
-        START,
-        route_entry,
-        {"deliver_hint": "deliver_hint", "evaluate_submission": "evaluate_submission"},
-    )
-    builder.add_edge("deliver_hint", END)
-    builder.add_edge("evaluate_submission", END)
-    return builder.compile()
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "question_type": self.question_type,
+            "prompt": self.prompt,
+            "anchor": self.anchor.to_dict(),
+            "rubric": dict(self.rubric),
+            "hint_level_used": self.hint_level_used,
+            "probe_count": self.probe_count,
+            "answer_revealed": self.answer_revealed,
+            "status": self.status,
+            "conversation": list(self.conversation),
+            "diagnosis": self.diagnosis,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "Check":
+        return cls(
+            question_type=str(data["question_type"]),
+            prompt=str(data["prompt"]),
+            anchor=SmartAnchor.from_dict(data["anchor"]),
+            rubric=data["rubric"],  # type: ignore[arg-type]
+            hint_level_used=int(data.get("hint_level_used", 0)),
+            probe_count=int(data.get("probe_count", 0)),
+            answer_revealed=bool(data.get("answer_revealed", False)),
+            status=str(data.get("status", "open")),
+            conversation=list(data.get("conversation") or []),
+            diagnosis=data.get("diagnosis"),
+        )
+
+
+def start_check(
+    root: str | Path,
+    path: str,
+    symbol: str,
+    question_type: str = "explain_causality",
+    *,
+    prompt: str = "",
+    rubric: Mapping[str, Any] | None = None,
+) -> Check:
+    """出一道题：先生成基线（顺带过符号门禁），宿主模型给了题目或评分标准时替换掉基线的对应部分。"""
+
+    check = baseline_check(root, path, symbol, question_type)
+    if prompt.strip():
+        check.prompt = prompt.strip()[:500]
+    if rubric is not None:
+        check.rubric = normalize_rubric(rubric, check.rubric)
+    return check

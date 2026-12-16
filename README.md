@@ -13,7 +13,19 @@
 
 ## 安装
 
-### 1. 先装 uv
+### 最快：让 Agent 帮你装
+
+把下面这句话发给 Claude Code 或 Codex：
+
+```text
+按 https://github.com/chameleonn4/lab-study 的 README 里「给 Agent 的安装步骤」，帮我安装 lab-study 学习插件。
+```
+
+它会检查环境、装好插件，需要装 uv 时会先问你。装完新开一个会话就能用。
+
+### 自己动手装
+
+#### 1. 先装 uv
 
 插件的本地服务由 [uv](https://docs.astral.sh/uv/) 启动，它会自动准备 Python 和依赖，不需要你手动建虚拟环境。
 
@@ -29,7 +41,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 校园网下载慢时，可以给 uv 配国内镜像，例如设置环境变量 `UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`。
 
-### 2. 装插件
+#### 2. 装插件
 
 **Claude Code**
 
@@ -53,6 +65,38 @@ codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-stu
 ```
 
 **不装插件也能用。** 把 `skills/study/` 复制到项目的 `.claude/skills/study/`（Claude Code）或 `.agents/skills/study/`（Codex）。没有本地服务时，学习进度会记在项目根目录的 `.lab-study-progress.md` 里（会被加进 `.git/info/exclude`，不进 git）。
+
+## 给 Agent 的安装步骤
+
+> 这一节写给替用户安装插件的 Agent。按顺序做，每一步都告诉用户结果。只运行下面列出的命令。
+
+1. **检查 uv。** 运行 `uv --version`。
+   - 能输出版本号就进入第 2 步。
+   - 没装：先问用户“lab-study 需要 uv 来启动本地服务，要我帮你装吗？”，**用户同意后**再装：
+     - Windows：`winget install --id=astral-sh.uv -e`；没有 winget 时用 `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`。
+     - macOS / Linux：`curl -LsSf https://astral.sh/uv/install.sh | sh`。
+   - 装完后当前终端可能还找不到 `uv`，新开一个终端再运行 `uv --version` 确认。
+   - 用户在国内、下载很慢时，告诉用户可以设置环境变量 `UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`。
+
+2. **装插件。** 按你自己是哪个宿主选一组命令：
+   - **Claude Code**（需要 2.1.337 及以上）：
+     ```text
+     claude plugin marketplace add chameleonn4/lab-study
+     claude plugin install lab-study@lab-study
+     ```
+   - **Codex**（这一组还没实测）：运行 `codex plugin marketplace add chameleonn4/lab-study`，然后请用户在 Codex 里输入 `/plugins` 选择安装 lab-study。如果这条命令不存在或失败，改用后备方案：
+     ```text
+     codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.1.0 lab-study mcp
+     ```
+     再把本仓库的 `skills/study/` 目录复制到用户项目的 `.agents/skills/study/`。
+
+3. **预先下载依赖。** 运行下面的命令，让第一次开会话时不用等下载（约 10–30 秒，看网速）：
+   ```text
+   uvx --from git+https://github.com/chameleonn4/lab-study@v0.1.0 lab-study --help
+   ```
+   能看到 `mcp` 和 `hook` 两个子命令就说明装好了。
+
+4. **告诉用户怎么开始。** 新开一个会话才会生效。Claude Code 里用 `/lab-study:study`，Codex 里用 `$study`。
 
 ## 数据放在哪
 

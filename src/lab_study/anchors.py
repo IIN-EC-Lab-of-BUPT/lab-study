@@ -1,6 +1,6 @@
 """智能锚点：记住“哪个文件、哪个符号、第几行、内容指纹”，代码变了也能找回来。
 
-路线的每一步、每条掌握记录、每条踩坑记录都挂一个锚点（`SmartAnchor`）。
+路线的每一步、每条掌握记录都挂一个锚点（`SmartAnchor`）。
 本模块做两件事：
 
 1. **符号门禁**（`validate_anchor`）：模型说“去看 `store.py` 的 `StateStore.save`”，
@@ -24,7 +24,7 @@
 |---|---|
 | `validate_anchor(root, path, symbol)` | `RepoGraph.validate_anchor(path, symbol)`（依赖图的方法） |
 | `anchor_from_chunks` | `RepoGraph.validate_anchor` 的核心逻辑 |
-| `SmartAnchor.from_dict` | （新增，读 `.study/` 和账本时用） |
+| `SmartAnchor.from_dict` | （新增，从账本读回锚点时用） |
 
 依赖图、PageRank 和路线生成留给 `routes.py`。
 """

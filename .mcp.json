@@ -3,7 +3,7 @@
     "lab-study": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/chameleonn4/lab-study@v0.1.0", "lab-study", "mcp"],
+      "args": ["--from", "git+https://github.com/chameleonn4/lab-study@v0.2.0", "lab-study", "mcp"],
       "env": { "LAB_STUDY_PROJECT_DIR": "${CLAUDE_PROJECT_DIR}" }
     }
   }

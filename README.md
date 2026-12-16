@@ -6,7 +6,8 @@
 
 - **先说、再讲、再检验。** 讲新内容前先让你说说自己的理解；讲完出一道费曼检验题，让你用自己的话讲清楚。不直接给答案，最多给两级线索。
 - **三档难度，对应面试官层层追问的顺序。** 第 1 档说清是什么，第 2 档说清怎么做，第 3 档说清为什么（设计取舍）。你自己选档；准备面试时可以开“连环追问模式”，同一个点从第 1 档一路问到第 3 档。
-- **跨会话的掌握账本。** 记住你每个概念懂到第几档、哪里混淆过。下次开会话，直接从薄弱处接着学。代码改了，之前“已掌握”的概念会提醒你复核。
+- **四种提问风格。** 带教导师（默认）、友善面试官、压力面试官、同事讨论，随时可以换，下次开会话自动沿用。风格只改说话方式，不改评分和追问规则。
+- **跨会话的掌握账本。** 记住你每个概念懂到第几档、哪里混淆过。下次开会话，直接从薄弱处接着学。你在题后反馈里说“太抠细节”“没用”，下次出题会避开。代码改了，之前“已掌握”的概念会提醒你复核。
 - **阅读路线。** 先看全貌（入口、核心模块、谁调用谁），再从按依赖图重要性圈出的候选里，挑 3–5 个值得深挖、面试会问的技术点。
 
 插件本身**不调用任何模型接口**，也不需要任何密钥。题目评分由你正在用的宿主模型完成，追问上限、“要过答案最高 3 分”这类规则由插件在本地强制执行。
@@ -61,7 +62,7 @@ codex plugin marketplace add chameleonn4/lab-study
 然后在 Codex 里输入 `/plugins` 安装，新开会话生效，用 `$study` 开始。如果插件里的本地服务在 Codex 里没有启动，可以手动添加：
 
 ```text
-codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.1.0 lab-study mcp
+codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.2.0 lab-study mcp
 ```
 
 **不装插件也能用。** 把 `skills/study/` 复制到项目的 `.claude/skills/study/`（Claude Code）或 `.agents/skills/study/`（Codex）。没有本地服务时，学习进度会记在项目根目录的 `.lab-study-progress.md` 里（会被加进 `.git/info/exclude`，不进 git）。
@@ -88,13 +89,13 @@ codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-stu
      第一条输出里的 `SSH not configured, cloning via HTTPS` 是正常提示，不是报错。装完运行 `claude plugin list`，看到 `lab-study@lab-study`、状态 `enabled` 就说明插件装好了。
    - **Codex**（这一组还没实测）：运行 `codex plugin marketplace add chameleonn4/lab-study`，然后请用户在 Codex 里输入 `/plugins` 选择安装 lab-study。如果这条命令不存在或失败，改用后备方案：
      ```text
-     codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.1.0 lab-study mcp
+     codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.2.0 lab-study mcp
      ```
      再把本仓库的 `skills/study/` 目录复制到用户项目的 `.agents/skills/study/`。
 
 3. **预先下载依赖。** 运行下面的命令，让第一次开会话时不用等下载（首次一般几秒到半分钟，看网速）：
    ```text
-   uvx --from git+https://github.com/chameleonn4/lab-study@v0.1.0 lab-study --help
+   uvx --from git+https://github.com/chameleonn4/lab-study@v0.2.0 lab-study --help
    ```
    能看到 `mcp` 和 `hook` 两个子命令就说明装好了。
 
@@ -118,7 +119,7 @@ codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-stu
 | 部分 | 位置 | 做什么 |
 |---|---|---|
 | skill | `skills/study/SKILL.md` | 告诉宿主模型怎么教：先说、再讲、再检验，三档难度，不直接给答案 |
-| 本地 MCP 服务 | `src/lab_study/` | 13 个工具：读进度、生成路线、出题、给线索、记录回答、查掌握记录等 |
+| 本地 MCP 服务 | `src/lab_study/` | 14 个工具：读进度、记提问风格、生成路线、出题、给线索、记录回答、查掌握记录等 |
 | SessionStart hook | `hooks/hooks.json` | Claude Code 开会话时注入“学到哪了”，最多 1,500 字；没有记录时什么都不输出 |
 
 `src/lab_study/` 按依赖从底层到上层：
@@ -150,4 +151,4 @@ uvx --from . lab-study mcp
 
 ## 现状
 
-0.1.0，早期试用版。目前只对 Python 代码做符号级解析，其他语言按行处理。实验室共享路线和踩坑记录（目标仓库里的 `.study/` 目录）已设计，暂未实现。
+0.2.0，早期试用版。0.2.0 新增四种提问风格；题后反馈里学生嫌“没用”或“太抠细节”的题，下次开会话会提醒宿主避开。目前只对 Python 代码做符号级解析，其他语言按行处理。实验室共享路线和踩坑记录（目标仓库里的 `.study/` 目录）已设计，暂未实现。

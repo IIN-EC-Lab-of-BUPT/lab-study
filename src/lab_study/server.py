@@ -10,7 +10,8 @@ MCP（Model Context Protocol）是宿主调用外部工具的标准接口。这�
 
 | 工具 | 读写 | 做什么 |
 |---|---|---|
-| `study_status` | 只读 | 开场读进度：当前路线和下一步、最近检验、待复核概念、一段摘要 |
+| `study_status` | 只读 | 开场读进度：当前路线和下一步、提问风格、最近的负面反馈、最近检验、待复核概念、一段摘要 |
+| `set_style` | 写 | 记下学生选的提问风格（带教导师、友善面试官、压力面试官、同事讨论），跨会话沿用 |
 | `generate_route` | 只读 | 两层候选路线（全貌 + 深挖候选），只返回不保存 |
 | `save_route`、`list_routes` | 写 / 只读 | 保存宿主挑好、学生认可的个人路线；列出路线和进度 |
 | `resolve_anchors` | 只读 | 检查一批锚点在现在的代码里是 exact / relocated / drifted |
@@ -45,7 +46,8 @@ MAX_ANCHORS_PER_CALL = 50
 
 INSTRUCTIONS = """\
 lab-study 是学习层工具，配合 study skill 使用：先让学生说，再讲，再检验。
-- 开场先调用 study_status。
+- 开场先调用 study_status。按返回的 style 说话；recent_negative_feedback 里学生嫌“没用”或“太抠细节”的题型和角度，这次避开。
+- 学生选了或换了提问风格就调用 set_style。风格只改说话方式，不改档位、评分、追问和线索的规则。
 - 出题前让学生选档：1 说清是什么，2 说清怎么做，3 说清为什么。第 3 档必须传你读代码后写的 rubric。
 - start_check 返回的 rubric 是隐藏评分标准，绝不展示给学生。
 - 学生回答后，你按 rubric 打分，把 verdict 传给 record_attempt；追问次数和“要过答案最高 3 分”由服务端决定。
@@ -92,6 +94,9 @@ class StudyService:
     def study_status(self, repo: str = "") -> dict[str, Any]:
         root, repo_id = self._repo(repo)
         return self.ledger.study_status(repo_id, root)
+
+    def set_style(self, style: str) -> dict[str, Any]:
+        return self.ledger.set_style(style)
 
     def generate_route(self, repo: str = "", goal: str = "overview", focus: str = "",
                        level: str = "beginner") -> dict[str, Any]:
@@ -221,11 +226,20 @@ def build_server(service: StudyService | None = None):
 
     @tool(READ_ONLY)
     def study_status(repo: str = "") -> dict[str, Any]:
-        """开场读进度：当前路线和下一步、最近 3 次检验、最多 5 个待复核概念（含混淆点）、代码已变的概念数，外加一段摘要。
+        """开场读进度：当前路线和下一步、提问风格 style、最近的负面反馈 recent_negative_feedback、
+        最近 3 次检验、最多 5 个待复核概念（含混淆点）、代码已变的概念数，外加一段摘要。
 
         repo：项目根目录的绝对路径（Claude Code 里可省略）。
         """
         return svc.study_status(repo)
+
+    @tool(WRITES)
+    def set_style(style: Literal["mentor", "friendly_interviewer", "pressure_interviewer", "peer_review"],
+                  ) -> dict[str, Any]:
+        """记下学生选的提问风格，之后的会话沿用：mentor 带教导师（默认），friendly_interviewer 友善面试官，
+        pressure_interviewer 压力面试官，peer_review 同事讨论。只改说话方式，不改档位、评分、追问和线索的规则。
+        """
+        return svc.set_style(style)
 
     @tool(READ_ONLY)
     def generate_route(repo: str = "", goal: Literal["overview", "feature", "concept"] = "overview",

@@ -4,7 +4,7 @@
 sqlite3 是 Python 自带的标准库，学生不用装数据库，也不用配置。
 Claude Code 和 Codex 用的是同一份账本，因为都放在用户目录下。
 
-五张表（来自旧 `web_app.py` 的 `Registry`，`workspace_id` 换成 `repo_id`）：
+五张表来自旧 `web_app.py` 的 `Registry`（`workspace_id` 换成 `repo_id`），另加一张偏好表：
 
 | 表 | 一行是什么 |
 |---|---|
@@ -13,6 +13,7 @@ Claude Code 和 Codex 用的是同一份账本，因为都放在用户目录下�
 | `checks` | 一道检验题，整道题（含隐藏评分标准）以 JSON 存在 `check_json` |
 | `check_attempts` | 每次回答的原文和结果（追问或出结论） |
 | `mastery_records` | 每个概念一条：最近一次的结果，以及**已通过的最高档** |
+| `preferences` | 学生的个人偏好，目前只有提问风格（`style`），跨仓库通用 |
 
 **为什么记“已通过的最高档”。** 第 2 档讲得清不代表扛得住第 3 档的追问。
 账本记住最高档，下次就能推荐“该挑战第几档”，而不是从头问起。
@@ -32,7 +33,7 @@ Claude Code 和 Codex 用的是同一份账本，因为都放在用户目录下�
 | `list_mastery_records`（行号自愈） | `list_mastery` |
 | `override_mastery_record` 按 `record_id` | `override_mastery` 按 `concept_key` |
 | 线程、问答记录、设置、面试表 | 删除，只服务旧工作台 |
-| （无） | `study_status`、`record_feedback`、`export_stats` |
+| （无） | `study_status`、`record_feedback`、`export_stats`、`get_style`、`set_style` |
 """
 
 from __future__ import annotations
@@ -53,10 +54,19 @@ from .anchors import SmartAnchor, resolve_anchor_drift, validate_anchor
 from .checks import MASTERY_SCORE, TIERS, Check
 
 DEFAULT_LEDGER_PATH = Path.home() / ".lab-study" / "ledger.sqlite"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2：新增 preferences 表
 ROUTE_LAYERS = ("overview", "deep_dive")
 FEEDBACK_RATINGS = ("useful", "not_useful", "too_detailed")
 FEEDBACK_EVERY = 3  # 每出结论 3 道题，提醒问一次题后反馈
+FEEDBACK_LABELS = {"useful": "有用", "not_useful": "没用", "too_detailed": "太抠细节"}
+FEEDBACK_WINDOW = 5  # 开场看最近几条反馈，从中挑出“没用 / 太抠细节”提醒宿主调整出题
+STYLES = {  # 提问风格：只改说话方式，不改档位、评分、追问和线索的规则
+    "mentor": "带教导师",
+    "friendly_interviewer": "友善面试官",
+    "pressure_interviewer": "压力面试官",
+    "peer_review": "同事讨论",
+}
+DEFAULT_STYLE = "mentor"
 STATUS_SUMMARY_LIMIT = 1500  # study_status 摘要的最大字数
 
 SCHEMA = """
@@ -135,6 +145,11 @@ CREATE TABLE IF NOT EXISTS mastery_records (
     override_note TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (repo_id, concept_key)
+);
+CREATE TABLE IF NOT EXISTS preferences (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_routes_repo ON routes(repo_id, active);
 CREATE INDEX IF NOT EXISTS idx_steps_route ON route_steps(route_id, step_order);
@@ -573,6 +588,45 @@ class Ledger:
         if not updated:
             raise KeyError(f"找不到检验题 {check_id}。")
 
+    def recent_negative_feedback(self, repo_id: str) -> list[dict[str, Any]]:
+        """最近 FEEDBACK_WINDOW 条反馈里，学生说“没用”或“太抠细节”的那几条（新的在前）。
+
+        只看最近几条：学生后来又说“有用”，说明出题已经调整过来，旧的不满就不再提。
+        """
+
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT concept_key, tier, question_type, feedback_rating, feedback_note FROM checks"
+                " WHERE repo_id = ? AND feedback_rating IS NOT NULL ORDER BY rowid DESC LIMIT ?",
+                (repo_id, FEEDBACK_WINDOW),
+            ).fetchall()
+        return [
+            {"concept_key": row["concept_key"], "tier": int(row["tier"]), "question_type": row["question_type"],
+             "rating": row["feedback_rating"], "note": row["feedback_note"]}
+            for row in rows if row["feedback_rating"] != "useful"
+        ]
+
+    # ---------------------------------------------------------------- 提问风格
+
+    def get_style(self) -> dict[str, Any]:
+        """学生选的提问风格；没选过时是默认的带教导师。"""
+
+        with self._connect() as db:
+            row = db.execute("SELECT value FROM preferences WHERE key = 'style'").fetchone()
+        style = row["value"] if row and row["value"] in STYLES else DEFAULT_STYLE
+        return {"style": style, "label": STYLES[style], "chosen": bool(row)}
+
+    def set_style(self, style: str) -> dict[str, Any]:
+        if style not in STYLES:
+            raise ValueError(f"style 只能是 {'、'.join(f'{k}（{v}）' for k, v in STYLES.items())}。")
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO preferences(key, value, updated_at) VALUES ('style', ?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (style, utc_now()),
+            )
+        return self.get_style()
+
     # ---------------------------------------------------------------- 掌握记录
 
     def list_mastery(self, repo_id: str, root: str | Path, *, concept_keys: list[str] | None = None,
@@ -641,7 +695,8 @@ class Ledger:
     # ---------------------------------------------------------------- 汇总
 
     def study_status(self, repo_id: str, root: str | Path) -> dict[str, Any]:
-        """开场用的进度：当前路线和下一步、最近 3 次检验、最多 5 个待复核概念、代码已变的概念数，外加一段摘要。"""
+        """开场用的进度：当前路线和下一步、提问风格、最近的负面反馈、最近 3 次检验、
+        最多 5 个待复核概念、代码已变的概念数，外加一段摘要。"""
 
         route = self.active_route(repo_id, root)
         mastery = self.list_mastery(repo_id, root)
@@ -653,6 +708,8 @@ class Ledger:
             ).fetchall()]
         needs_review = [m for m in mastery if m["effective_status"] != "mastered"][:5]
         drifted = sum(m["effective_status"] == "drifted_review" for m in mastery)
+        style = self.get_style()
+        feedback = self.recent_negative_feedback(repo_id)
 
         lines = []
         if route:
@@ -662,6 +719,11 @@ class Ledger:
             lines.append(f"下一步：{nxt['title']}（{nxt['concept_key']}）。" if nxt else "路线已全部完成。")
         else:
             lines.append("还没有保存路线。")
+        lines.append(f"提问风格：{style['label']}{'' if style['chosen'] else '（默认，学生还没选过）'}。")
+        for item in feedback:
+            note = f"，原话：{item['note']}" if item["note"] else ""
+            lines.append(f"题后反馈：{item['concept_key']} 第 {item['tier']} 档那题"
+                         f"“{FEEDBACK_LABELS[item['rating']]}”{note}。这次出题要避开。")
         for item in recent:
             lines.append(f"最近检验：{item['concept_key']} 第 {item['tier']} 档 {item['score']} 分。")
         for item in needs_review:
@@ -672,6 +734,8 @@ class Ledger:
             lines.append(f"有 {drifted} 个已掌握的概念，代码在检验之后改过。")
         return {
             "route": route and {k: v for k, v in route.items() if k != "steps"},
+            "style": style,
+            "recent_negative_feedback": feedback,
             "recent_checks": recent,
             "needs_review": needs_review,
             "drifted_count": drifted,

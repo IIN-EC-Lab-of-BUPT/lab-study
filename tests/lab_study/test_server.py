@@ -112,6 +112,16 @@ class CheckFlowTest(ServerTestCase):
             self.svc.override_mastery("store.py::StateStore.save", "mastered", self.repo)
         self.assertIn("先检验一次", str(ctx.exception))
 
+    def test_style_is_remembered_and_shown_at_start(self):
+        self.assertEqual(self.svc.study_status(self.repo)["style"],
+                         {"style": "mentor", "label": "带教导师", "chosen": False})
+        self.assertEqual(self.svc.set_style("pressure_interviewer")["label"], "压力面试官")
+        status = self.svc.study_status(self.repo)
+        self.assertEqual((status["style"]["style"], status["style"]["chosen"]), ("pressure_interviewer", True))
+        self.assertIn("提问风格：压力面试官。", status["summary"])
+        with self.assertRaises(ValueError):
+            self.svc.set_style("rude")
+
     def test_resolve_anchors_reports_bad_input_per_item(self):
         good = self.svc.generate_route(self.repo)["overview"]["modules"][0]["anchor"]
         result = self.svc.resolve_anchors([good, {"symbol": "x"}], self.repo)["anchors"]
@@ -134,9 +144,9 @@ class McpProtocolTest(ServerTestCase):
     def test_tools_are_listed_with_read_only_hints(self):
         tools = self.run_client(lambda client: client.list_tools())
         hints = {tool.name: tool.annotations.read_only_hint for tool in tools}
-        self.assertEqual(len(hints), 13)
+        self.assertEqual(len(hints), 14)
         self.assertTrue(hints["study_status"] and hints["generate_route"] and hints["get_mastery"])
-        self.assertFalse(hints["start_check"] or hints["record_attempt"])
+        self.assertFalse(hints["start_check"] or hints["record_attempt"] or hints["set_style"])
         self.assertNotIn("add_pitfall", hints)  # .study/ 已搁置
 
     def test_call_tools_end_to_end(self):

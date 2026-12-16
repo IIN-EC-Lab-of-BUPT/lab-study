@@ -230,6 +230,27 @@ class FeedbackTest(LedgerTestCase):
         self.ledger.record_feedback(check_id, "useful", "问到点子上了")
         self.assertFalse(self.answer(4)[1]["feedback_due"])
 
+    def test_negative_feedback_is_shown_at_start_until_it_scrolls_out(self):
+        check_id, _ = self.answer(4)
+        self.ledger.record_feedback(check_id, "too_detailed", "问行号没意义")
+        status = self.ledger.study_status(self.repo_id, self.root)
+        self.assertEqual(status["recent_negative_feedback"][0]["rating"], "too_detailed")
+        self.assertIn("“太抠细节”，原话：问行号没意义", status["summary"])
+        for _ in range(5):  # 之后连着 5 题都说有用：旧的不满滑出窗口，不再提
+            check_id, _ = self.answer(4)
+            self.ledger.record_feedback(check_id, "useful")
+        status = self.ledger.study_status(self.repo_id, self.root)
+        self.assertEqual(status["recent_negative_feedback"], [])
+        self.assertNotIn("太抠细节", status["summary"])
+
+    def test_style_defaults_to_mentor_and_is_shared_across_repos(self):
+        self.assertEqual(self.ledger.get_style(), {"style": "mentor", "label": "带教导师", "chosen": False})
+        self.ledger.set_style("friendly_interviewer")
+        reopened = Ledger(self.ledger.path)  # 新会话重新打开账本
+        self.assertEqual(reopened.get_style()["label"], "友善面试官")
+        with self.assertRaises(ValueError):
+            self.ledger.set_style("strict")
+
     def test_feedback_rejects_bad_input(self):
         check_id, _ = self.answer(4)
         with self.assertRaises(ValueError):

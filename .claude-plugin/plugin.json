@@ -1,6 +1,6 @@
 {
   "name": "lab-study",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "在 Claude Code 里读懂一个代码仓库：先说、再讲、再检验，记录你懂到第几档",
   "author": { "name": "chameleonn4" },
   "repository": "https://github.com/chameleonn4/lab-study"

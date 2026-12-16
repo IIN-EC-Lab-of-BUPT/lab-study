@@ -161,26 +161,28 @@ def _dedent(snippet: str) -> str:
 
 def _baseline_prompt(tier: int, question_type: str, anchor: SmartAnchor, callers: list[str], callees: list[str],
                      calls: list[str], guards: list[str]) -> str:
-    where = f"`{anchor.path}` 中的 `{anchor.symbol}`（第 {anchor.start_line}–{anchor.end_line} 行）"
+    """宿主没写题干时的兜底题干。宿主应按学生选的提问风格自己写，这里尽量写成面试官会说的话。"""
+
+    where = f"`{anchor.path}` 第 {anchor.start_line}–{anchor.end_line} 行的 `{anchor.symbol}`"
     name = f"`{anchor.path}` 里的 `{anchor.symbol}`"
-    downstream = "、".join(callees[:2]) or "下游依赖"
+    downstream = "、".join(callees[:2]) or "下游"
     upstream = "、".join(callers[:2]) or "调用方"
     if tier == 1:
         if question_type == "trace_flow":
-            return f"不用讲细节，粗略说说一次运行里 {name} 处在哪个环节：从 {upstream} 到它，再到 {downstream}，大概经过哪几块？"
-        return f"不用讲细节，用一两句话说清 {name} 在整个项目里负责什么：谁会用到它，它又把哪些事交给了 {downstream}？"
+            return f"粗略说说就行：一次运行里，从 {upstream} 到 {name}，再到 {downstream}，大概经过哪几块？"
+        return f"先不聊细节，你用一两句话说说 {name} 在项目里是干什么的，谁会用到它，它又把活交给了谁，比如 {downstream}？"
     if question_type == "predict_next":
-        return f"不看后续代码，根据{where}的实现，预测它处理完之后，数据或状态会流向哪里？遇到异常输入会怎样？"
+        return f"{where} 处理完以后，你觉得数据或状态接下来会去哪？要是进来的是异常输入，会发生什么？"
     if question_type == "trace_flow":
-        return f"从 {upstream} 调用{where}开始，数据依次经过哪几步，最后流到哪里（比如 {downstream}）？每一步做了什么？"
+        return f"从 {upstream} 调用 {where} 开始，你带我走一遍：数据依次经过哪几步，每步做了什么，最后落到哪里？"
     if question_type == "change_impact":
-        return f"假设要改变{where}的行为，需要跟着改哪几处？{upstream} 要不要改？哪一处最容易漏改，为什么？"
+        return f"假如现在要改 {where} 的行为，你会跟着改哪几处？{upstream} 那边要不要动？最容易漏的是哪一处？"
     if question_type == "concept_in_project":
-        mechanism = "、".join(guards) or "、".join(calls[:2]) or "它用到的工程机制"
-        return f"{where}用了哪些机制来保证正确性（比如 {mechanism}）？为什么需要它们？去掉或换一种做法会怎样？"
+        mechanism = "、".join(guards) or "、".join(calls[:2]) or "这些工程机制"
+        return f"{where} 里用到了 {mechanism}，它们是在防什么问题？去掉或者换个做法会怎样？"
     if question_type == "design_tradeoff":
-        return f"{where}为什么这样设计？说出一种你能想到的其他做法，比较两种做法各自的代价，以及什么情况下现在的做法会出问题。"
-    return f"合上代码，用自己的话讲清{where}接收什么输入、做了哪步关键处理，以及为什么这样设计。"
+        return f"{where} 为什么要这么写？你能想到别的写法吗？两种各有什么代价，现在这种在什么情况下会出问题？"
+    return f"不看代码，你给我讲讲 {where}：它接收什么，关键的那一步在做什么，为什么要这么做？"
 
 
 def resolve_question_type(tier: int, question_type: str | None) -> str:

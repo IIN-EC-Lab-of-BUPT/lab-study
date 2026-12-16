@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+
+# 本地数据：账本和学习进度只属于自己，不进 git
+*.sqlite
+*.sqlite-*
+.lab-study-progress.md
+
+# 密钥
+.env
+.env.*

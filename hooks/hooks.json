@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uvx --from git+https://github.com/chameleonn4/lab-study@v0.1.0 lab-study hook session-start",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

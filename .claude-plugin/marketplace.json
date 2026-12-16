@@ -1,0 +1,11 @@
+{
+  "name": "lab-study",
+  "owner": { "name": "chameleonn4" },
+  "plugins": [
+    {
+      "name": "lab-study",
+      "source": "./",
+      "description": "先说、再讲、再检验：费曼检验、掌握账本、阅读路线"
+    }
+  ]
+}

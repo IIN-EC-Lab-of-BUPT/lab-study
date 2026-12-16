@@ -70,8 +70,9 @@ codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-stu
 
 > 这一节写给替用户安装插件的 Agent。按顺序做，每一步都告诉用户结果。只运行下面列出的命令。
 
-1. **检查 uv。** 运行 `uv --version`。
-   - 能输出版本号就进入第 2 步。
+1. **检查 git 和 uv。** 运行 `git --version` 和 `uv --version`。
+   - 两个都能输出版本号就进入第 2 步。
+   - 没有 git：插件市场和第 3 步都要用 git 从 GitHub 拉代码。告诉用户先装 git（Windows 可用 `winget install --id=Git.Git -e`，同样要**用户同意后**再装），装好后新开一个终端再继续。
    - 没装：先问用户“lab-study 需要 uv 来启动本地服务，要我帮你装吗？”，**用户同意后**再装：
      - Windows：`winget install --id=astral-sh.uv -e`；没有 winget 时用 `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`。
      - macOS / Linux：`curl -LsSf https://astral.sh/uv/install.sh | sh`。
@@ -79,18 +80,19 @@ codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-stu
    - 用户在国内、下载很慢时，告诉用户可以设置环境变量 `UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`。
 
 2. **装插件。** 按你自己是哪个宿主选一组命令：
-   - **Claude Code**（需要 2.1.337 及以上）：
+   - **Claude Code**（需要 2.1.337 及以上）：先运行 `claude --version`，版本低于 2.1.337 时请用户先升级 Claude Code，不要继续。版本够就运行：
      ```text
      claude plugin marketplace add chameleonn4/lab-study
      claude plugin install lab-study@lab-study
      ```
+     第一条输出里的 `SSH not configured, cloning via HTTPS` 是正常提示，不是报错。装完运行 `claude plugin list`，看到 `lab-study@lab-study`、状态 `enabled` 就说明插件装好了。
    - **Codex**（这一组还没实测）：运行 `codex plugin marketplace add chameleonn4/lab-study`，然后请用户在 Codex 里输入 `/plugins` 选择安装 lab-study。如果这条命令不存在或失败，改用后备方案：
      ```text
      codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.1.0 lab-study mcp
      ```
      再把本仓库的 `skills/study/` 目录复制到用户项目的 `.agents/skills/study/`。
 
-3. **预先下载依赖。** 运行下面的命令，让第一次开会话时不用等下载（约 10–30 秒，看网速）：
+3. **预先下载依赖。** 运行下面的命令，让第一次开会话时不用等下载（首次一般几秒到半分钟，看网速）：
    ```text
    uvx --from git+https://github.com/chameleonn4/lab-study@v0.1.0 lab-study --help
    ```
@@ -104,6 +106,10 @@ codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-stu
 |---|---|---|
 | 掌握账本（检验记录、回答原文、路线进度） | `~/.lab-study/ledger.sqlite`，可用环境变量 `LAB_STUDY_HOME` 改目录 | 不会，只在你的电脑上 |
 | 代码和对话 | 由宿主（Claude Code / Codex）处理 | 和你平时使用宿主一样 |
+| 插件本体（Claude Code） | `~/.claude/plugins/cache/lab-study/`；市场副本在 `~/.claude/plugins/marketplaces/lab-study/`；启用记录在 `~/.claude/settings.json` | 不会 |
+| 本地服务的 Python 环境 | uv 的缓存目录（`uv cache dir` 可查） | 不会 |
+
+在 Claude Code 里卸载：`claude plugin uninstall lab-study@lab-study`。卸载不会删掉掌握账本，要清空记录就删 `~/.lab-study/`。
 
 `lab-study` 的 `export_stats` 工具可以导出匿名统计（检验次数、通过率、好题比例），只含计数，不含代码和回答原文。
 

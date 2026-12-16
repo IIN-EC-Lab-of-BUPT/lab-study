@@ -38,6 +38,7 @@ Claude Code 和 Codex 用的是同一份账本，因为都放在用户目录下�
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -139,6 +140,13 @@ CREATE INDEX IF NOT EXISTS idx_routes_repo ON routes(repo_id, active);
 CREATE INDEX IF NOT EXISTS idx_steps_route ON route_steps(route_id, step_order);
 CREATE INDEX IF NOT EXISTS idx_checks_repo ON checks(repo_id, created_at);
 """
+
+
+def default_ledger_path() -> Path:
+    """账本位置：环境变量 `LAB_STUDY_HOME` 指定的目录，否则 `~/.lab-study/`。"""
+
+    home = os.environ.get("LAB_STUDY_HOME", "").strip()
+    return Path(home).expanduser() / "ledger.sqlite" if home else DEFAULT_LEDGER_PATH
 
 
 def utc_now() -> str:

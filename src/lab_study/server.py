@@ -37,7 +37,7 @@ from typing import Any, Callable, Literal, Mapping
 
 from .anchors import SmartAnchor, resolve_anchor_drift, validate_anchor
 from .checks import CheckClosedError, start_check as make_check
-from .ledger import DEFAULT_LEDGER_PATH, Ledger
+from .ledger import Ledger, default_ledger_path
 from .routes import generate_route as make_route
 from .workspace import checked_root, resolve_repo_root
 
@@ -53,6 +53,17 @@ lab-study 是学习层工具，配合 study skill 使用：先让学生说，再
 """
 
 
+def package_version() -> str:
+    """插件自己的版本号（来自 pyproject.toml）；没安装、直接从源码运行时为 dev。"""
+
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("lab-study")
+    except PackageNotFoundError:
+        return "dev"
+
+
 def resolve_repo(repo: str = "") -> Path:
     """确定项目根目录：先用工具参数，再用启动时的环境变量；最后解析到 git 根目录并做安全检查。"""
 
@@ -64,13 +75,6 @@ def resolve_repo(repo: str = "") -> Path:
             raise ValueError("repo 必须是项目根目录的绝对路径。")
         return checked_root(resolve_repo_root(candidate))
     raise ValueError("不知道项目在哪：请传入 repo（项目根目录的绝对路径）。")
-
-
-def default_ledger_path() -> Path:
-    """账本位置：环境变量 `LAB_STUDY_HOME` 指定的目录，否则 `~/.lab-study/`。"""
-
-    home = os.environ.get("LAB_STUDY_HOME", "").strip()
-    return Path(home).expanduser() / "ledger.sqlite" if home else DEFAULT_LEDGER_PATH
 
 
 class StudyService:
@@ -210,7 +214,7 @@ def build_server(service: StudyService | None = None):
     from fastmcp import FastMCP
 
     svc = service or StudyService()
-    mcp = FastMCP("lab-study", instructions=INSTRUCTIONS)
+    mcp = FastMCP("lab-study", instructions=INSTRUCTIONS, version=package_version())
 
     def tool(annotations: dict[str, Any]):
         return lambda fn: mcp.tool(annotations=annotations)(_as_tool_error(fn))
@@ -327,4 +331,4 @@ def build_server(service: StudyService | None = None):
 def main() -> None:
     """用 stdio 启动 MCP 服务（`lab-study mcp` 会调用它）。"""
 
-    build_server().run()
+    build_server().run(transport="stdio", show_banner=False)  # 横幅会混进宿主日志

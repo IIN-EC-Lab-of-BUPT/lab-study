@@ -1,0 +1,27 @@
+# 只打包 src/lab_study（学习插件核心）。根目录下的旧工作台代码不进包，继续用 requirements.txt。
+[project]
+name = "lab-study"
+version = "0.1.0"
+description = "装进 Claude Code / Codex 的学习插件：费曼检验、掌握账本、阅读路线。不调用任何模型接口。"
+requires-python = ">=3.11"  # fastmcp 的最低要求
+dependencies = [
+    # 唯一的第三方依赖。按 4.x 测过，锁住大版本，避免升级后接口变了。
+    "fastmcp>=4.2,<5",
+]
+
+[project.scripts]
+lab-study = "lab_study.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lab_study"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/lab_study", "pyproject.toml"]
+
+# uv 默认只在 pyproject.toml 变了时才重新构建本地目录；开发时改了源码也要重建，否则 uvx 跑的是旧代码。
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]

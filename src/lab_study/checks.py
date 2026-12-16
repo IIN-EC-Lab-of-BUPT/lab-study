@@ -11,6 +11,17 @@
        否则 → 得出结论：分数、讲对的点、遗漏的点、混淆的概念
 ```
 
+**三档难度（`tier`）由浅入深**，对应面试官层层追问的顺序，学生自己选：
+
+| 档 | 说给学生的话 | 考什么 | 题型 |
+|---|---|---|---|
+| 1 | 说清是什么 | 模块在项目里负责什么、谁用它、它把活交给谁 | 划分职责、全流程追踪（粗） |
+| 2 | 说清怎么做 | 关键步骤、数据怎么流、边界怎么处理 | 讲清因果、预测下游、全流程追踪（细） |
+| 3 | 说清为什么 | 考虑过哪些做法、各自代价、什么情况会出问题 | 设计取舍、改动影响、概念落地 |
+
+第 3 档没有确定性基线：语法树看得出“这里加了锁”，看不出“为什么用锁不用队列”，
+所以第 3 档必须由宿主模型读代码后写评分标准，而且至少一条要点要讲取舍或失效条件。
+
 **评分由宿主模型做，规则由本模块守。** 宿主模型读学生的回答，对照评分标准给出
 分数、是否含糊、追问问题等（`verdict`）。本模块不判断回答好坏，只强制执行三条规则：
 追问最多 2 轮、线索最多 2 级、要过答案的题最高 3 分且记为待复核。
@@ -35,7 +46,7 @@
 | `Check.next_hint` / `Check.submit` | `build_practice_turn_graph` 的两个 LangGraph 节点 |
 | `offline_verdict` | 评分节点里“没有模型时”的分支 |
 | `MAX_PROBES` | `MAX_PRACTICE_PROBES` |
-| `Check.reveal_answer`、`normalize_rubric` | （新增） |
+| `Check.reveal_answer`、`normalize_rubric`、三档难度 `tier` | （新增） |
 
 旧版的两次模型调用（出题润色、评分）删掉了，改由宿主模型完成；两个节点的 LangGraph 图
 改成了 `Check` 上的普通方法，状态用 `to_dict` / `from_dict` 存进账本。
@@ -65,7 +76,18 @@ QUESTION_TYPES = {
     "change_impact": "改动影响",
     "concept_in_project": "概念落地",
     "trace_flow": "全流程追踪",
+    "design_tradeoff": "设计取舍",
 }
+
+TIERS = {1: "说清是什么", 2: "说清怎么做", 3: "说清为什么"}
+# 每档可用的题型，第一个是默认题型。全流程追踪在第 1 档问粗粒度，在第 2 档问细粒度。
+TIER_QUESTION_TYPES = {
+    1: ("locate_responsibility", "trace_flow"),
+    2: ("explain_causality", "predict_next", "trace_flow"),
+    3: ("design_tradeoff", "change_impact", "concept_in_project"),
+}
+# 第 3 档的评分要点里至少一条要带这些词之一，保证考的是取舍，而不是换个说法的第 2 档。
+TRADEOFF_MARKERS = ("为什么", "代价", "取舍", "权衡", "替代", "换成", "而不是", "如果", "失败", "风险", "瓶颈", "扩展", "缺点", "好处")
 
 # 回答里出现这些词，说明学生自己也不确定。
 VAGUE_MARKERS = ("不确定", "好像", "大概", "猜", "不知道")
@@ -137,30 +159,60 @@ def _dedent(snippet: str) -> str:
     return "\n".join(line[cut:] for line in lines)
 
 
-def _baseline_prompt(question_type: str, anchor: SmartAnchor, callers: list[str], callees: list[str],
+def _baseline_prompt(tier: int, question_type: str, anchor: SmartAnchor, callers: list[str], callees: list[str],
                      calls: list[str], guards: list[str]) -> str:
     where = f"`{anchor.path}` 中的 `{anchor.symbol}`（第 {anchor.start_line}–{anchor.end_line} 行）"
+    name = f"`{anchor.path}` 里的 `{anchor.symbol}`"
     downstream = "、".join(callees[:2]) or "下游依赖"
     upstream = "、".join(callers[:2]) or "调用方"
+    if tier == 1:
+        if question_type == "trace_flow":
+            return f"不用讲细节，粗略说说一次运行里 {name} 处在哪个环节：从 {upstream} 到它，再到 {downstream}，大概经过哪几块？"
+        return f"不用讲细节，用一两句话说清 {name} 在整个项目里负责什么：谁会用到它，它又把哪些事交给了 {downstream}？"
     if question_type == "predict_next":
         return f"不看后续代码，根据{where}的实现，预测它处理完之后，数据或状态会流向哪里？遇到异常输入会怎样？"
-    if question_type == "locate_responsibility":
-        return f"如果要修改和{where}相关的逻辑，哪些职责属于它自己，哪些委托给了 {downstream}？请用自己的话划清边界。"
+    if question_type == "trace_flow":
+        return f"从 {upstream} 调用{where}开始，数据依次经过哪几步，最后流到哪里（比如 {downstream}）？每一步做了什么？"
     if question_type == "change_impact":
         return f"假设要改变{where}的行为，需要跟着改哪几处？{upstream} 要不要改？哪一处最容易漏改，为什么？"
     if question_type == "concept_in_project":
         mechanism = "、".join(guards) or "、".join(calls[:2]) or "它用到的工程机制"
         return f"{where}用了哪些机制来保证正确性（比如 {mechanism}）？为什么需要它们？去掉或换一种做法会怎样？"
-    if question_type == "trace_flow":
-        return f"从 {upstream} 调用{where}开始，数据依次经过哪几步，最后流到哪里（比如 {downstream}）？每一步做了什么？"
+    if question_type == "design_tradeoff":
+        return f"{where}为什么这样设计？说出一种你能想到的其他做法，比较两种做法各自的代价，以及什么情况下现在的做法会出问题。"
     return f"合上代码，用自己的话讲清{where}接收什么输入、做了哪步关键处理，以及为什么这样设计。"
 
 
-def baseline_check(root: str | Path, path: str, symbol: str, question_type: str = "explain_causality") -> "Check":
-    """用确定性规则出一道题：先过符号门禁，再读真实代码，生成题目和评分标准。"""
+def resolve_question_type(tier: int, question_type: str | None) -> str:
+    """校验档位和题型是否匹配；没给题型时用这一档的默认题型。"""
 
+    if tier not in TIERS:
+        raise ValueError(f"tier 只能是 1（{TIERS[1]}）、2（{TIERS[2]}）或 3（{TIERS[3]}）。")
+    allowed = TIER_QUESTION_TYPES[tier]
+    if not question_type:
+        return allowed[0]
     if question_type not in QUESTION_TYPES:
         raise ValueError(f"question_type 只能是 {', '.join(QUESTION_TYPES)}。")
+    if question_type not in allowed:
+        labels = "、".join(f"{t}（{QUESTION_TYPES[t]}）" for t in allowed)
+        raise ValueError(f"第 {tier} 档（{TIERS[tier]}）只能用这些题型：{labels}。")
+    return question_type
+
+
+def baseline_check(
+    root: str | Path,
+    path: str,
+    symbol: str,
+    tier: int = 2,
+    question_type: str | None = None,
+) -> "Check":
+    """用确定性规则出一道题：先过符号门禁，再读真实代码，生成题目和评分标准。
+
+    第 3 档也会生成基线，但它的要点只是占位（线索和关键词可以拿来补缺），
+    `start_check` 会要求宿主模型提供第 3 档的评分标准。
+    """
+
+    question_type = resolve_question_type(tier, question_type)
     anchor = validate_anchor(root, path, symbol, strict_symbol=True)
     if anchor is None:
         raise ValueError(f"符号门禁：仓库里找不到 `{path}` 中的 `{symbol}`。")
@@ -171,13 +223,21 @@ def baseline_check(root: str | Path, path: str, symbol: str, question_type: str 
     callers = sorted(graph.in_edges.get(anchor.path, {}))[:3]
     calls, guards = extract_code_signals(snippet, anchor.symbol)
 
-    must_cover = [f"说明 `{anchor.symbol}` 的输入是什么、在 `{anchor.path}` 里负责什么"]
-    if calls:
-        must_cover.append(f"讲出关键的协作步骤（比如 {', '.join(calls[:3])}）分别起什么作用")
-    if callees:
-        must_cover.append(f"分清 `{anchor.path}` 自己做的事和交给 {', '.join(callees[:2])} 做的事")
-    elif guards:
-        must_cover.append(f"说明 {', '.join(guards)} 在这里防的是什么问题")
+    if tier == 1:
+        must_cover = [f"一两句话说清 `{anchor.symbol}` 在项目里负责什么"]
+        if callers or callees:
+            must_cover.append(
+                f"说出它和上下游的关系：谁用它（{', '.join(callers[:2]) or '调用方'}），"
+                f"它交给谁（{', '.join(callees[:2]) or '下游'}）"
+            )
+    else:
+        must_cover = [f"说明 `{anchor.symbol}` 的输入是什么、在 `{anchor.path}` 里负责什么"]
+        if calls:
+            must_cover.append(f"讲出关键的协作步骤（比如 {', '.join(calls[:3])}）分别起什么作用")
+        if callees:
+            must_cover.append(f"分清 `{anchor.path}` 自己做的事和交给 {', '.join(callees[:2])} 做的事")
+        elif guards:
+            must_cover.append(f"说明 {', '.join(guards)} 在这里防的是什么问题")
 
     preview = [line.strip() for line in snippet.splitlines() if line.strip()][:3]
     hint_target = f"它和 {', '.join(callees[:2])} 直接协作" if callees else f"留意其中的调用 {', '.join(calls[:2]) or '和返回值'}"
@@ -200,9 +260,10 @@ def baseline_check(root: str | Path, path: str, symbol: str, question_type: str 
     }
     return Check(
         question_type=question_type,
-        prompt=_baseline_prompt(question_type, anchor, callers, callees, calls, guards),
+        prompt=_baseline_prompt(tier, question_type, anchor, callers, callees, calls, guards),
         anchor=anchor,
         rubric=rubric,
+        tier=tier,
     )
 
 
@@ -243,10 +304,11 @@ def _clean_pairs(value: Any, limit: int) -> list[dict[str, str]]:
     return pairs[:limit]
 
 
-def normalize_rubric(raw: Mapping[str, Any], fallback: HiddenRubric) -> HiddenRubric:
+def normalize_rubric(raw: Mapping[str, Any], fallback: HiddenRubric, tier: int = 2) -> HiddenRubric:
     """校验宿主模型写的评分标准；缺的部分用基线补上，锚点永远以服务端为准。
 
     “必须讲到的点”只要有一条是细节题就整体拒绝，让模型重写，而不是悄悄删掉。
+    第 3 档还要求至少一条要点讲取舍或失效条件。
     """
 
     points = _clean_list(raw.get("must_cover_points"), 4)
@@ -257,6 +319,11 @@ def normalize_rubric(raw: Mapping[str, Any], fallback: HiddenRubric) -> HiddenRu
         raise ValueError(
             "这些必须讲到的点只考记忆、检验不出是否真懂：" + "；".join(rejected)
             + "。请改写成职责、数据流向、设计原因或失败边界。"
+        )
+    if tier == 3 and not any(marker in point for point in points for marker in TRADEOFF_MARKERS):
+        raise ValueError(
+            "第 3 档（说清为什么）的必须讲到的点里，至少要有一条讲设计取舍：为什么这样做、"
+            "其他做法的代价，或者什么情况下会出问题。"
         )
     hints = _clean_list(raw.get("progressive_hints"), MAX_HINTS)
     return {
@@ -341,6 +408,7 @@ class Check:
     prompt: str
     anchor: SmartAnchor
     rubric: HiddenRubric
+    tier: int = 2  # 难度档：1 说清是什么，2 说清怎么做，3 说清为什么
     hint_level_used: int = 0
     probe_count: int = 0
     answer_revealed: bool = False
@@ -417,6 +485,9 @@ class Check:
             or ([] if mastered else list(self.rubric.get("common_misconceptions") or [])[:1]),
             "next_action": result["next_action"] or self._default_next_action(mastered),
             "review_anchor": self.anchor.to_dict(),
+            "tier": self.tier,
+            # 这一档通过了，就建议挑战下一档（连环追问模式按这个字段往上问）。
+            "suggest_next_tier": self.tier + 1 if mastered and self.tier < max(TIERS) else None,
             "probes_used": self.probe_count,
             "hints_used": self.hint_level_used,
             "answer_revealed": self.answer_revealed,
@@ -425,8 +496,10 @@ class Check:
 
     def _default_next_action(self, mastered: bool) -> str:
         a = self.anchor
+        if mastered and self.tier < max(TIERS):
+            return f"第 {self.tier} 档（{TIERS[self.tier]}）已通过，可以挑战第 {self.tier + 1} 档（{TIERS[self.tier + 1]}）。"
         if mastered:
-            return f"`{a.symbol}` 的核心职责已经讲清，可以继续下一步。"
+            return f"`{a.symbol}` 已经能讲清设计取舍，可以继续下一个深挖点。"
         return f"回看 `{a.path}` 第 {a.start_line}–{a.end_line} 行的 `{a.symbol}`，再复述一次。"
 
     def public_view(self) -> dict[str, Any]:
@@ -435,6 +508,8 @@ class Check:
         return {
             "question_type": self.question_type,
             "question_label": QUESTION_TYPES[self.question_type],
+            "tier": self.tier,
+            "tier_label": TIERS[self.tier],
             "prompt": self.prompt,
             "anchor": self.anchor.to_dict(),
         }
@@ -445,6 +520,7 @@ class Check:
             "prompt": self.prompt,
             "anchor": self.anchor.to_dict(),
             "rubric": dict(self.rubric),
+            "tier": self.tier,
             "hint_level_used": self.hint_level_used,
             "probe_count": self.probe_count,
             "answer_revealed": self.answer_revealed,
@@ -460,6 +536,7 @@ class Check:
             prompt=str(data["prompt"]),
             anchor=SmartAnchor.from_dict(data["anchor"]),
             rubric=data["rubric"],  # type: ignore[arg-type]
+            tier=int(data.get("tier", 2)),
             hint_level_used=int(data.get("hint_level_used", 0)),
             probe_count=int(data.get("probe_count", 0)),
             answer_revealed=bool(data.get("answer_revealed", False)),
@@ -473,16 +550,22 @@ def start_check(
     root: str | Path,
     path: str,
     symbol: str,
-    question_type: str = "explain_causality",
+    tier: int = 2,
+    question_type: str | None = None,
     *,
     prompt: str = "",
     rubric: Mapping[str, Any] | None = None,
 ) -> Check:
-    """出一道题：先生成基线（顺带过符号门禁），宿主模型给了题目或评分标准时替换掉基线的对应部分。"""
+    """出一道题：先生成基线（顺带过符号门禁），宿主模型给了题目或评分标准时替换掉基线的对应部分。
 
-    check = baseline_check(root, path, symbol, question_type)
+    第 3 档必须提供 `rubric`：取舍只能由读懂代码的人判断，确定性基线给不出来。
+    """
+
+    if tier == 3 and rubric is None:
+        raise ValueError("第 3 档（说清为什么）需要宿主模型读代码后写评分标准（rubric），没有确定性基线。")
+    check = baseline_check(root, path, symbol, tier, question_type)
     if prompt.strip():
         check.prompt = prompt.strip()[:500]
     if rubric is not None:
-        check.rubric = normalize_rubric(rubric, check.rubric)
+        check.rubric = normalize_rubric(rubric, check.rubric, tier)
     return check

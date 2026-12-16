@@ -9,6 +9,7 @@ from pathlib import Path
 from lab_study.checks import (
     MAX_PROBES,
     QUESTION_TYPES,
+    TIER_QUESTION_TYPES,
     Check,
     CheckClosedError,
     baseline_check,
@@ -73,10 +74,16 @@ class BaselineTest(RepoTestCase):
         self.assertIn("第 4–8 行", check.prompt)
         self.assertEqual(check.status, "open")
 
-    def test_every_question_type_has_a_prompt(self):
-        prompts = {qtype: baseline_check(self.root, "store.py", "StateStore.save", qtype).prompt for qtype in QUESTION_TYPES}
-        self.assertEqual(len(set(prompts.values())), len(QUESTION_TYPES))
-        self.assertIn("service.py", prompts["change_impact"])  # 调用方要不要跟着改
+    def test_every_tier_and_question_type_has_its_own_prompt(self):
+        prompts = {
+            (tier, qtype): baseline_check(self.root, "store.py", "StateStore.save", tier, qtype).prompt
+            for tier, qtypes in TIER_QUESTION_TYPES.items()
+            for qtype in qtypes
+        }
+        self.assertEqual(len(set(prompts.values())), len(prompts))
+        self.assertEqual({q for _, q in prompts}, set(QUESTION_TYPES))  # 每种题型都分到了某一档
+        self.assertIn("service.py", prompts[(3, "change_impact")])  # 调用方要不要跟着改
+        self.assertNotIn("第 4–8 行", prompts[(1, "locate_responsibility")])  # 第 1 档不扣细节
 
     def test_symbol_gate_and_unknown_question_type(self):
         with self.assertRaises(ValueError):
@@ -84,7 +91,47 @@ class BaselineTest(RepoTestCase):
         with self.assertRaises(ValueError):
             baseline_check(self.root, "missing.py", "main")
         with self.assertRaises(ValueError):
-            baseline_check(self.root, "store.py", "StateStore.save", "recall_variable_name")
+            baseline_check(self.root, "store.py", "StateStore.save", 2, "recall_variable_name")
+
+
+class TierTest(RepoTestCase):
+    def test_default_question_type_per_tier(self):
+        self.assertEqual(baseline_check(self.root, "store.py", "StateStore.save", 1).question_type, "locate_responsibility")
+        self.assertEqual(baseline_check(self.root, "store.py", "StateStore.save").question_type, "explain_causality")
+
+    def test_question_type_must_match_tier(self):
+        with self.assertRaises(ValueError) as ctx:
+            baseline_check(self.root, "store.py", "StateStore.save", 1, "design_tradeoff")
+        self.assertIn("第 1 档", str(ctx.exception))
+        for bad_tier in (0, 4, "2"):
+            with self.subTest(tier=bad_tier), self.assertRaises(ValueError):
+                baseline_check(self.root, "store.py", "StateStore.save", bad_tier)
+
+    def test_tier_one_rubric_asks_for_role_not_details(self):
+        rubric = baseline_check(self.root, "store.py", "StateStore.save", 1).rubric
+        self.assertIn("负责什么", rubric["must_cover_points"][0])
+        self.assertIn("service.py", rubric["must_cover_points"][1])
+
+    def test_tier_three_requires_host_rubric_about_tradeoffs(self):
+        with self.assertRaises(ValueError) as ctx:
+            self.check(tier=3)
+        self.assertIn("没有确定性基线", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            self.check(tier=3, rubric=GOOD_RUBRIC)  # 只讲了做法，没讲取舍
+        self.assertIn("设计取舍", str(ctx.exception))
+        check = self.check(tier=3, rubric={
+            **GOOD_RUBRIC,
+            "must_cover_points": ["用锁而不是队列：实现简单，代价是高并发时写入排队变慢"],
+        })
+        self.assertEqual((check.tier, check.question_type), (3, "design_tradeoff"))
+
+    def test_passing_a_tier_suggests_the_next(self):
+        diagnosis = self.check(tier=1).submit("它负责把名字存进库，被 service 调用", verdict(4))["diagnosis"]
+        self.assertEqual((diagnosis["tier"], diagnosis["suggest_next_tier"]), (1, 2))
+        self.assertIn("第 2 档", diagnosis["next_action"])
+        self.assertIsNone(self.check(tier=1).submit("不清楚", verdict(2))["diagnosis"]["suggest_next_tier"])
+        top = self.check(tier=3, rubric={**GOOD_RUBRIC, "must_cover_points": ["加锁的代价是并发写入会排队"]})
+        self.assertIsNone(top.submit("讲清了取舍", verdict(5))["diagnosis"]["suggest_next_tier"])
 
 
 class RubricTest(RepoTestCase):
@@ -197,6 +244,7 @@ class SerializationTest(RepoTestCase):
         check.next_hint()
         check.submit("好像是存数据", verdict(2, ambiguous=True, probe="存之前呢？"))
         restored = Check.from_dict(check.to_dict())
+        self.assertEqual(restored.tier, 2)
         self.assertEqual(restored.to_dict(), check.to_dict())
         self.assertEqual(restored.next_hint()["level"], 2)
 
@@ -205,6 +253,7 @@ class SerializationTest(RepoTestCase):
         self.assertNotIn("rubric", view)
         self.assertNotIn("锁里完成", str(view))
         self.assertEqual(view["question_label"], "讲清因果")
+        self.assertEqual((view["tier"], view["tier_label"]), (2, "说清怎么做"))
 
 
 if __name__ == "__main__":

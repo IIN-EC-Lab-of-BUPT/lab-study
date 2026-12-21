@@ -1,4 +1,4 @@
-"""MCP 服务：把前面几个模块接成宿主（Claude Code / Codex）能调用的工具。
+"""MCP 服务：把前面几个模块接成宿主（Claude Code / Codex / Antigravity）能调用的工具。
 
 MCP（Model Context Protocol）是宿主调用外部工具的标准接口。这个服务跑在学生自己的电脑上：
 宿主用 stdio（标准输入输出）把它当子进程启动，不连任何服务器，也不调用任何模型。
@@ -24,7 +24,7 @@ MCP（Model Context Protocol）是宿主调用外部工具的标准接口。这�
 
 **项目目录从哪来。** 每个工具都有 `repo` 参数（项目根目录的绝对路径），因为 Codex 没有文档说明 MCP 服务的工作目录。
 Claude Code 会在启动配置里把 `${CLAUDE_PROJECT_DIR}` 换成项目目录，放进环境变量 `LAB_STUDY_PROJECT_DIR`，所以那边可以不传。
-Codex 不认识这个变量，会原样留下 `${...}`，这里当作没设置。
+Codex 不认识这个变量，会原样留下 `${...}`，这里当作没设置。Antigravity 的配置（mcp_config.json）不设这个变量，同样靠 `repo` 参数。
 
 `.study/` 相关的工具（共享路线、踩坑记录）已搁置，不在这里。
 """

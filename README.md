@@ -1,8 +1,8 @@
 # lab-study
 
-装进 Claude Code、Codex 和 DeepSeek Harness 的学习插件，帮你真正读懂一个代码仓库。
+装进 Claude Code、Codex、Antigravity 和 DeepSeek Harness 的学习插件，帮你真正读懂一个代码仓库。
 
-读代码、搜代码、讲代码，交给你已经在用的 Claude Code、Codex 或 DeepSeek Harness。lab-study 只补它们缺的**学习层**：
+读代码、搜代码、讲代码，交给你已经在用的 Claude Code、Codex、Antigravity 或 DeepSeek Harness。lab-study 只补它们缺的**学习层**：
 
 - **先说、再讲、再检验。** 讲新内容前先让你说说自己的理解；讲完出一道费曼检验题，让你用自己的话讲清楚。不直接给答案，最多给两级线索。
 - **三档难度，对应面试官层层追问的顺序。** 第 1 档说清是什么，第 2 档说清怎么做，第 3 档说清为什么（设计取舍）。你自己选档；准备面试时可以开“连环追问模式”，同一个点从第 1 档一路问到第 3 档。
@@ -16,7 +16,7 @@
 
 ### 最快：让 Agent 帮你装
 
-把下面这句话发给 Claude Code 或 Codex：
+把下面这句话发给 Claude Code、Codex 或 Antigravity：
 
 ```text
 按 https://github.com/chameleonn4/lab-study 的 README 里「给 Agent 的安装步骤」，帮我安装 lab-study 学习插件。
@@ -62,8 +62,16 @@ codex plugin marketplace add chameleonn4/lab-study
 然后在 Codex 里输入 `/plugins` 安装，新开会话生效，用 `$study` 开始。如果插件里的本地服务在 Codex 里没有启动，可以手动添加：
 
 ```text
-codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.2.0 lab-study mcp
+codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.3.0 lab-study mcp
 ```
+
+**Antigravity**
+
+```text
+agy plugin install https://github.com/chameleonn4/lab-study
+```
+
+装好后新开一个会话，说“学一下这个项目”开始。开会话时会自动注入上次的学习进度。
 
 **DeepSeek Harness（DSH）**
 
@@ -75,7 +83,7 @@ dsh plugin --profile web add github:chameleonn4/lab-study
 
 装好后重启 DSH、新开一个会话，说“学一下这个项目”，或用 `/study` 开始。DSH 没有开会话时自动注入进度的 hook，进度由 `study` 技能开场时读取。
 
-**不装插件也能用。** 把 `skills/study/` 复制到项目的 `.claude/skills/study/`（Claude Code）或 `.agents/skills/study/`（Codex）。没有本地服务时，学习进度会记在项目根目录的 `.lab-study-progress.md` 里（会被加进 `.git/info/exclude`，不进 git）。
+**不装插件也能用。** 把 `skills/study/` 复制到项目的 `.claude/skills/study/`（Claude Code）或 `.agents/skills/study/`（Codex、Antigravity）。没有本地服务时，学习进度会记在项目根目录的 `.lab-study-progress.md` 里（会被加进 `.git/info/exclude`，不进 git）。
 
 ## 给 Agent 的安装步骤
 
@@ -99,28 +107,30 @@ dsh plugin --profile web add github:chameleonn4/lab-study
      第一条输出里的 `SSH not configured, cloning via HTTPS` 是正常提示，不是报错。装完运行 `claude plugin list`，看到 `lab-study@lab-study`、状态 `enabled` 就说明插件装好了。
    - **Codex**（这一组还没实测）：运行 `codex plugin marketplace add chameleonn4/lab-study`，然后请用户在 Codex 里输入 `/plugins` 选择安装 lab-study。如果这条命令不存在或失败，改用后备方案：
      ```text
-     codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.2.0 lab-study mcp
+     codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.3.0 lab-study mcp
      ```
      再把本仓库的 `skills/study/` 目录复制到用户项目的 `.agents/skills/study/`。
+   - **Antigravity**：运行 `agy plugin install https://github.com/chameleonn4/lab-study`，再运行 `agy plugin list`，看到 `lab-study (enabled, …)`、组件为 1 skill、1 MCP server、1 hook 就说明装好了。
 
 3. **预先下载依赖。** 运行下面的命令，让第一次开会话时不用等下载（首次一般几秒到半分钟，看网速）：
    ```text
-   uvx --from git+https://github.com/chameleonn4/lab-study@v0.2.0 lab-study --help
+   uvx --from git+https://github.com/chameleonn4/lab-study@v0.3.0 lab-study --help
    ```
    能看到 `mcp` 和 `hook` 两个子命令就说明装好了。
 
-4. **告诉用户怎么开始。** 新开一个会话才会生效。Claude Code 里用 `/lab-study:study`，Codex 里用 `$study`。
+4. **告诉用户怎么开始。** 新开一个会话才会生效。Claude Code 里用 `/lab-study:study`，Codex 里用 `$study`，Antigravity 里说“学一下这个项目”。
 
 ## 数据放在哪
 
 | 数据 | 位置 | 会不会上传 |
 |---|---|---|
 | 掌握账本（检验记录、回答原文、路线进度） | `~/.lab-study/ledger.sqlite`，可用环境变量 `LAB_STUDY_HOME` 改目录 | 不会，只在你的电脑上 |
-| 代码和对话 | 由宿主（Claude Code / Codex / DSH）处理 | 和你平时使用宿主一样 |
+| 代码和对话 | 由宿主（Claude Code / Codex / Antigravity / DSH）处理 | 和你平时使用宿主一样 |
 | 插件本体（Claude Code） | `~/.claude/plugins/cache/lab-study/`；市场副本在 `~/.claude/plugins/marketplaces/lab-study/`；启用记录在 `~/.claude/settings.json` | 不会 |
+| 插件本体（Antigravity） | `~/.gemini/config/plugins/lab-study/` | 不会 |
 | 本地服务的 Python 环境 | uv 的缓存目录（`uv cache dir` 可查） | 不会 |
 
-在 Claude Code 里卸载：`claude plugin uninstall lab-study@lab-study`。卸载不会删掉掌握账本，要清空记录就删 `~/.lab-study/`。
+在 Claude Code 里卸载：`claude plugin uninstall lab-study@lab-study`；在 Antigravity 里卸载：`agy plugin uninstall lab-study`。卸载不会删掉掌握账本，要清空记录就删 `~/.lab-study/`。
 
 `lab-study` 的 `export_stats` 工具可以导出匿名统计（检验次数、通过率、好题比例），只含计数，不含代码和回答原文。
 
@@ -129,6 +139,7 @@ dsh plugin --profile web add github:chameleonn4/lab-study
 | 部分 | 位置 | 做什么 |
 |---|---|---|
 | skill | `skills/study/SKILL.md` | 告诉宿主模型怎么教：先说、再讲、再检验，三档难度，不直接给答案 |
+| Antigravity 入口 | `.antigravity-plugin/plugin.json`、`mcp_config.json`、`hooks.json` | Antigravity 只读这几个文件名：插件清单、本地服务、开会话时注入进度的 hook |
 | DSH 入口 | `package.json`、`cordis.patch.yml`、`dsh/index.js` | 在 DeepSeek Harness 里注册 study 技能，并用它自带的 MCP 客户端启动本地服务 |
 | 本地 MCP 服务 | `src/lab_study/` | 14 个工具：读进度、记提问风格、生成路线、出题、给线索、记录回答、查掌握记录等 |
 | SessionStart hook | `hooks/hooks.json` | Claude Code 开会话时注入“学到哪了”，最多 1,500 字；没有记录时什么都不输出 |
@@ -162,7 +173,7 @@ uvx --from . lab-study mcp
 
 ## 现状
 
-0.2.0，早期试用版。0.2.0 新增四种提问风格；题后反馈里学生嫌“没用”或“太抠细节”的题，下次开会话会提醒宿主避开。目前只对 Python 代码做符号级解析，其他语言按行处理。实验室共享路线和踩坑记录（目标仓库里的 `.study/` 目录）已设计，暂未实现。
+0.3.0，早期试用版。0.3.0 支持 Antigravity；0.2.0 新增四种提问风格；题后反馈里学生嫌“没用”或“太抠细节”的题，下次开会话会提醒宿主避开。目前只对 Python 代码做符号级解析，其他语言按行处理。实验室共享路线和踩坑记录（目标仓库里的 `.study/` 目录）已设计，暂未实现。
 
 ## 许可证
 

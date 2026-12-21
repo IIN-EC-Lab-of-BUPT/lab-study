@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "lab-study": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/chameleonn4/lab-study@v0.3.0", "lab-study", "mcp"]
+    }
+  }
+}

@@ -1,0 +1,11 @@
+# DeepSeek Harness 的接入配置：一行注册 study 技能，一行用 DSH 自带的 MCP 客户端启动本地服务。
+- insert:
+    - id: lab-study-skill
+      name: dsh-lab-study
+    - id: lab-study-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: lab-study
+        transport: stdio
+        command: uvx
+        args: ['--from', 'git+https://github.com/chameleonn4/lab-study@v0.2.0', 'lab-study', 'mcp']

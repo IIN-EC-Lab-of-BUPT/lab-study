@@ -3,6 +3,8 @@
 name = "lab-study"
 version = "0.2.0"
 description = "装进 Claude Code / Codex 的学习插件：费曼检验、掌握账本、阅读路线。不调用任何模型接口。"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"  # fastmcp 的最低要求
 dependencies = [
     # 唯一的第三方依赖。按 4.x 测过，锁住大版本，避免升级后接口变了。

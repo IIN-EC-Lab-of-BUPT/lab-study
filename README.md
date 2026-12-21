@@ -1,8 +1,8 @@
 # lab-study
 
-装进 Claude Code 和 Codex 的学习插件，帮你真正读懂一个代码仓库。
+装进 Claude Code、Codex 和 DeepSeek Harness 的学习插件，帮你真正读懂一个代码仓库。
 
-读代码、搜代码、讲代码，交给你已经在用的 Claude Code 或 Codex。lab-study 只补它们缺的**学习层**：
+读代码、搜代码、讲代码，交给你已经在用的 Claude Code、Codex 或 DeepSeek Harness。lab-study 只补它们缺的**学习层**：
 
 - **先说、再讲、再检验。** 讲新内容前先让你说说自己的理解；讲完出一道费曼检验题，让你用自己的话讲清楚。不直接给答案，最多给两级线索。
 - **三档难度，对应面试官层层追问的顺序。** 第 1 档说清是什么，第 2 档说清怎么做，第 3 档说清为什么（设计取舍）。你自己选档；准备面试时可以开“连环追问模式”，同一个点从第 1 档一路问到第 3 档。
@@ -65,6 +65,16 @@ codex plugin marketplace add chameleonn4/lab-study
 codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.2.0 lab-study mcp
 ```
 
+**DeepSeek Harness（DSH）**
+
+桌面版：打开 **插件** 页，点 **添加插件**，填 `github:chameleonn4/lab-study`，安装后启用。命令行（`dsh web`）：
+
+```text
+dsh plugin --profile web add github:chameleonn4/lab-study
+```
+
+装好后重启 DSH、新开一个会话，说“学一下这个项目”，或用 `/study` 开始。DSH 没有开会话时自动注入进度的 hook，进度由 `study` 技能开场时读取。
+
 **不装插件也能用。** 把 `skills/study/` 复制到项目的 `.claude/skills/study/`（Claude Code）或 `.agents/skills/study/`（Codex）。没有本地服务时，学习进度会记在项目根目录的 `.lab-study-progress.md` 里（会被加进 `.git/info/exclude`，不进 git）。
 
 ## 给 Agent 的安装步骤
@@ -106,7 +116,7 @@ codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-stu
 | 数据 | 位置 | 会不会上传 |
 |---|---|---|
 | 掌握账本（检验记录、回答原文、路线进度） | `~/.lab-study/ledger.sqlite`，可用环境变量 `LAB_STUDY_HOME` 改目录 | 不会，只在你的电脑上 |
-| 代码和对话 | 由宿主（Claude Code / Codex）处理 | 和你平时使用宿主一样 |
+| 代码和对话 | 由宿主（Claude Code / Codex / DSH）处理 | 和你平时使用宿主一样 |
 | 插件本体（Claude Code） | `~/.claude/plugins/cache/lab-study/`；市场副本在 `~/.claude/plugins/marketplaces/lab-study/`；启用记录在 `~/.claude/settings.json` | 不会 |
 | 本地服务的 Python 环境 | uv 的缓存目录（`uv cache dir` 可查） | 不会 |
 
@@ -119,6 +129,7 @@ codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-stu
 | 部分 | 位置 | 做什么 |
 |---|---|---|
 | skill | `skills/study/SKILL.md` | 告诉宿主模型怎么教：先说、再讲、再检验，三档难度，不直接给答案 |
+| DSH 入口 | `package.json`、`cordis.patch.yml`、`dsh/index.js` | 在 DeepSeek Harness 里注册 study 技能，并用它自带的 MCP 客户端启动本地服务 |
 | 本地 MCP 服务 | `src/lab_study/` | 14 个工具：读进度、记提问风格、生成路线、出题、给线索、记录回答、查掌握记录等 |
 | SessionStart hook | `hooks/hooks.json` | Claude Code 开会话时注入“学到哪了”，最多 1,500 字；没有记录时什么都不输出 |
 
@@ -152,3 +163,7 @@ uvx --from . lab-study mcp
 ## 现状
 
 0.2.0，早期试用版。0.2.0 新增四种提问风格；题后反馈里学生嫌“没用”或“太抠细节”的题，下次开会话会提醒宿主避开。目前只对 Python 代码做符号级解析，其他语言按行处理。实验室共享路线和踩坑记录（目标仓库里的 `.study/` 目录）已设计，暂未实现。
+
+## 许可证
+
+[MIT](LICENSE)

@@ -1,0 +1,12 @@
+{
+  "name": "dsh-lab-study",
+  "version": "0.2.0",
+  "description": "Learn a codebase in DeepSeek Harness: explain it first, get taught, then answer a Feynman-style check, with mastery tracked across sessions",
+  "type": "module",
+  "main": "dsh/index.js",
+  "files": ["dsh", "skills", "cordis.patch.yml"],
+  "keywords": ["dsh-plugin", "deepseek-harness", "learning", "mcp", "skill"],
+  "repository": { "type": "git", "url": "git+https://github.com/chameleonn4/lab-study.git" },
+  "license": "MIT",
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

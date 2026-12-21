@@ -3,6 +3,7 @@
   "version": "0.2.0",
   "description": "在 Codex 里读懂一个代码仓库：先说、再讲、再检验，记录你懂到第几档",
   "author": { "name": "chameleonn4" },
+  "license": "MIT",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": { "displayName": "Lab Study", "shortDescription": "费曼检验与掌握账本" }

@@ -122,6 +122,14 @@ class CheckFlowTest(ServerTestCase):
         with self.assertRaises(ValueError):
             self.svc.set_style("rude")
 
+    def test_status_mentions_update_only_when_newer(self):
+        cache = self.svc.ledger.path.parent / "update-check.json"
+        cache.write_text('{"checked_at": 0, "latest": "0.4.0"}', encoding="utf-8")
+        with mock.patch("lab_study.server.package_version", return_value="0.3.0"):
+            self.assertEqual(self.svc.study_status(self.repo)["update"]["latest"], "0.4.0")
+        with mock.patch("lab_study.server.package_version", return_value="0.4.0"):
+            self.assertNotIn("update", self.svc.study_status(self.repo))
+
     def test_resolve_anchors_reports_bad_input_per_item(self):
         good = self.svc.generate_route(self.repo)["overview"]["modules"][0]["anchor"]
         result = self.svc.resolve_anchors([good, {"symbol": "x"}], self.repo)["anchors"]

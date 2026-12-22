@@ -1,7 +1,7 @@
 # 只打包 src/lab_study（学习插件核心）。根目录下的旧工作台代码不进包，继续用 requirements.txt。
 [project]
 name = "lab-study"
-version = "0.2.0"
+version = "0.3.0"
 description = "装进 Claude Code / Codex 的学习插件：费曼检验、掌握账本、阅读路线。不调用任何模型接口。"
 license = "MIT"
 license-files = ["LICENSE"]

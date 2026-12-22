@@ -1,6 +1,6 @@
 {
   "name": "dsh-lab-study",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Learn a codebase in DeepSeek Harness: explain it first, get taught, then answer a Feynman-style check, with mastery tracked across sessions",
   "type": "module",
   "main": "dsh/index.js",

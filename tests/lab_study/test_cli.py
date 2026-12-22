@@ -47,10 +47,10 @@ class HookTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def hook(self, payload) -> tuple[int, str]:
+    def hook(self, payload, output_format="text") -> tuple[int, str]:
         stdin = FakeStdin(payload if isinstance(payload, str) else json.dumps(payload))
         stdout = io.StringIO()
-        return run_session_start_hook(stdin, stdout), stdout.getvalue()
+        return run_session_start_hook(stdin, stdout, output_format), stdout.getvalue()
 
     def study_once(self):
         svc = StudyService(Ledger(self.home / "ledger.sqlite"))
@@ -90,6 +90,22 @@ class HookTest(unittest.TestCase):
         self.assertEqual(self.hook({"cwd": str(self.root / "missing")}), (0, ""))
         with mock.patch("lab_study.ledger.Ledger.study_status", side_effect=RuntimeError("boom")):
             self.assertEqual(self.hook({"cwd": str(self.root)}), (0, ""))
+
+    def test_antigravity_format_injects_one_system_message(self):
+        self.study_once()
+        for payload in ({"cwd": str(self.root)}, {"workspacePaths": [str(self.root)]}):
+            code, out = self.hook(payload, "antigravity")
+            self.assertEqual(code, 0)
+            result = json.loads(out)
+            self.assertEqual(list(result), ["injectSteps"])  # 它严格解析，多一个键就整条作废
+            [step] = result["injectSteps"]
+            self.assertTrue(step["systemMessage"]["systemMessage"].startswith(HOOK_HEADER))
+
+    def test_antigravity_format_is_empty_object_when_nothing_to_say(self):
+        self.assertEqual(self.hook({"cwd": str(self.root)}, "antigravity"), (0, "{}\n"))
+        self.study_once()
+        with mock.patch("lab_study.ledger.Ledger.study_status", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.hook({"cwd": str(self.root)}, "antigravity"), (0, "{}\n"))
 
 
 class CommandTest(unittest.TestCase):

@@ -1,0 +1,11 @@
+{
+  "lab-study-progress": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "uvx --from git+https://github.com/chameleonn4/lab-study@v0.3.0 lab-study hook session-start --format antigravity",
+        "timeout": 30
+      }
+    ]
+  }
+}

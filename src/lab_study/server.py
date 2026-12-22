@@ -1,7 +1,7 @@
-"""MCP 服务：把前面几个模块接成宿主（Claude Code / Codex）能调用的工具。
+"""MCP 服务：把前面几个模块接成宿主（Claude Code / Codex / Antigravity）能调用的工具。
 
 MCP（Model Context Protocol）是宿主调用外部工具的标准接口。这个服务跑在学生自己的电脑上：
-宿主用 stdio（标准输入输出）把它当子进程启动，不连任何服务器，也不调用任何模型。
+宿主用 stdio（标准输入输出）把它当子进程启动，不调用任何模型。唯一的联网是每天最多一次查新版本，见 `updates.py`。
 
 分两层，方便测试，也方便读：
 
@@ -10,7 +10,7 @@ MCP（Model Context Protocol）是宿主调用外部工具的标准接口。这�
 
 | 工具 | 读写 | 做什么 |
 |---|---|---|
-| `study_status` | 只读 | 开场读进度：当前路线和下一步、提问风格、最近的负面反馈、最近检验、待复核概念、一段摘要 |
+| `study_status` | 只读 | 开场读进度：当前路线和下一步、提问风格、最近的负面反馈、最近检验、待复核概念、一段摘要；有新版时多一项 `update` |
 | `set_style` | 写 | 记下学生选的提问风格（带教导师、友善面试官、压力面试官、同事讨论），跨会话沿用 |
 | `generate_route` | 只读 | 两层候选路线（全貌 + 深挖候选），只返回不保存 |
 | `save_route`、`list_routes` | 写 / 只读 | 保存宿主挑好、学生认可的个人路线；列出路线和进度 |
@@ -24,7 +24,7 @@ MCP（Model Context Protocol）是宿主调用外部工具的标准接口。这�
 
 **项目目录从哪来。** 每个工具都有 `repo` 参数（项目根目录的绝对路径），因为 Codex 没有文档说明 MCP 服务的工作目录。
 Claude Code 会在启动配置里把 `${CLAUDE_PROJECT_DIR}` 换成项目目录，放进环境变量 `LAB_STUDY_PROJECT_DIR`，所以那边可以不传。
-Codex 不认识这个变量，会原样留下 `${...}`，这里当作没设置。
+Codex 不认识这个变量，会原样留下 `${...}`，这里当作没设置。Antigravity 的配置（mcp_config.json）不设这个变量，同样靠 `repo` 参数。
 
 `.study/` 相关的工具（共享路线、踩坑记录）已搁置，不在这里。
 """
@@ -40,6 +40,7 @@ from .anchors import SmartAnchor, resolve_anchor_drift, validate_anchor
 from .checks import CheckClosedError, start_check as make_check
 from .ledger import Ledger, default_ledger_path
 from .routes import generate_route as make_route
+from .updates import start_background_check, update_notice
 from .workspace import checked_root, resolve_repo_root
 
 MAX_ANCHORS_PER_CALL = 50
@@ -48,6 +49,7 @@ INSTRUCTIONS = """\
 lab-study 是学习层工具，配合 study skill 使用：先让学生说，再讲，再检验。
 - 开场先调用 study_status。按返回的 style 说话；recent_negative_feedback 里学生嫌“没用”或“太抠细节”的题型和角度，这次避开。
 - 学生选了或换了提问风格就调用 set_style。风格只改说话方式，不改档位、评分、追问和线索的规则。
+- study_status 返回 update 时，用一句话告诉学生有新版和你这个宿主的更新方式，一次会话只说一次；学生没同意就不要替他更新。
 - 出题前让学生选档：1 说清是什么，2 说清怎么做，3 说清为什么。第 3 档必须传你读代码后写的 rubric。
 - start_check 返回的 rubric 是隐藏评分标准，绝不展示给学生。
 - 学生回答后，你按 rubric 打分，把 verdict 传给 record_attempt；追问次数和“要过答案最高 3 分”由服务端决定。
@@ -93,7 +95,9 @@ class StudyService:
 
     def study_status(self, repo: str = "") -> dict[str, Any]:
         root, repo_id = self._repo(repo)
-        return self.ledger.study_status(repo_id, root)
+        status = self.ledger.study_status(repo_id, root)
+        update = update_notice(self.ledger.path.parent, package_version())
+        return {**status, "update": update} if update else status
 
     def set_style(self, style: str) -> dict[str, Any]:
         return self.ledger.set_style(style)
@@ -227,7 +231,7 @@ def build_server(service: StudyService | None = None):
     @tool(READ_ONLY)
     def study_status(repo: str = "") -> dict[str, Any]:
         """开场读进度：当前路线和下一步、提问风格 style、最近的负面反馈 recent_negative_feedback、
-        最近 3 次检验、最多 5 个待复核概念（含混淆点）、代码已变的概念数，外加一段摘要。
+        最近 3 次检验、最多 5 个待复核概念（含混淆点）、代码已变的概念数，外加一段摘要。有新版时才有 update：版本号和各宿主的更新方式。
 
         repo：项目根目录的绝对路径（Claude Code 里可省略）。
         """
@@ -345,4 +349,5 @@ def build_server(service: StudyService | None = None):
 def main() -> None:
     """用 stdio 启动 MCP 服务（`lab-study mcp` 会调用它）。"""
 
+    start_background_check(default_ledger_path().parent)
     build_server().run(transport="stdio", show_banner=False)  # 横幅会混进宿主日志

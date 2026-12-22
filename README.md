@@ -10,7 +10,7 @@
 - **跨会话的掌握账本。** 记住你每个概念懂到第几档、哪里混淆过。下次开会话，直接从薄弱处接着学。你在题后反馈里说“太抠细节”“没用”，下次出题会避开。代码改了，之前“已掌握”的概念会提醒你复核。
 - **阅读路线。** 先看全貌（入口、核心模块、谁调用谁），再从按依赖图重要性圈出的候选里，挑 3–5 个值得深挖、面试会问的技术点。
 
-插件本身**不调用任何模型接口**，也不需要任何密钥。题目评分由你正在用的宿主模型完成，追问上限、“要过答案最高 3 分”这类规则由插件在本地强制执行。
+插件本身**不调用任何模型接口**，也不需要任何密钥。它只在检查新版本时联网，每天最多一次，可以关（见[更新](#更新)）。题目评分由你正在用的宿主模型完成，追问上限、“要过答案最高 3 分”这类规则由插件在本地强制执行。
 
 ## 安装
 
@@ -120,6 +120,23 @@ dsh plugin --profile web add github:chameleonn4/lab-study
 
 4. **告诉用户怎么开始。** 新开一个会话才会生效。Claude Code 里用 `/lab-study:study`，Codex 里用 `$study`，Antigravity 里说“学一下这个项目”。
 
+## 更新
+
+有新版时，开场读进度会顺带提醒你一句，**不会自己更新**：插件会在你的电脑上运行代码，什么时候换由你决定。更新后新开一个会话生效，掌握账本会保留。
+
+| 宿主 | 更新方式 | 自动更新 |
+|---|---|---|
+| Claude Code | `claude plugin marketplace update lab-study`，再 `claude plugin update lab-study@lab-study` | 默认关。想开就运行 `/plugin`，在 **Marketplaces** 里选 lab-study 打开 |
+| Codex | `codex plugin marketplace upgrade lab-study` | 新版 Codex 启动时会自动更新从 Git 添加的市场 |
+| Antigravity | 重新运行 `agy plugin install https://github.com/chameleonn4/lab-study` | 没有 |
+| DeepSeek Harness | 在插件页或 dsh-market 里点更新 | 默认关 |
+
+只复制了 `skills/study/` 的话，要自己重新复制一次。用 `codex mcp add` 手动添加的，要把命令里的版本号改成新版再添加一次。0.2.0 及更早的版本没有提醒功能，需要手动更新一次。
+
+**提醒是怎么查的。** 本地服务启动时在后台读取本仓库在 GitHub 上的公开标签列表，每天最多一次，不发送学习记录、代码或项目信息。查不到就跳过。结果缓存在 `~/.lab-study/update-check.json`，所以刚发布的新版可能下一次开会话才提醒。
+
+**关掉提醒和联网检查：** 在 `~/.lab-study/` 里新建一个名为 `no-update-check` 的空文件，或者直接对 Agent 说“别再提醒 lab-study 更新”。
+
 ## 数据放在哪
 
 | 数据 | 位置 | 会不会上传 |
@@ -154,6 +171,7 @@ dsh plugin --profile web add github:chameleonn4/lab-study
 | `routes.py` | 依赖图 + PageRank，生成“全貌 + 深挖候选”两层路线 |
 | `checks.py` | 费曼检验：三档难度、隐藏评分标准、两级线索、最多两轮追问 |
 | `ledger.py` | SQLite 掌握账本：按档记录、漂移检查、题后反馈、匿名统计 |
+| `updates.py` | 新版本提醒：后台查标签、缓存结果，只提醒不更新 |
 | `server.py` | 把上面这些接成 MCP 工具 |
 | `cli.py` | 命令入口：`lab-study mcp`、`lab-study hook session-start` |
 
@@ -173,7 +191,7 @@ uvx --from . lab-study mcp
 
 ## 现状
 
-0.3.0，早期试用版。0.3.0 支持 Antigravity；0.2.0 新增四种提问风格；题后反馈里学生嫌“没用”或“太抠细节”的题，下次开会话会提醒宿主避开。目前只对 Python 代码做符号级解析，其他语言按行处理。实验室共享路线和踩坑记录（目标仓库里的 `.study/` 目录）已设计，暂未实现。
+0.3.0，早期试用版。0.3.0 支持 Antigravity，新增新版本提醒；0.2.0 新增四种提问风格；题后反馈里学生嫌“没用”或“太抠细节”的题，下次开会话会提醒宿主避开。目前只对 Python 代码做符号级解析，其他语言按行处理。实验室共享路线和踩坑记录（目标仓库里的 `.study/` 目录）已设计，暂未实现。
 
 ## 许可证
 

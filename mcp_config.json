@@ -2,7 +2,7 @@
   "mcpServers": {
     "lab-study": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/chameleonn4/lab-study@v0.3.0", "lab-study", "mcp"]
+      "args": ["--from", "git+https://github.com/IIN-EC-Lab-of-BUPT/lab-study@v0.4.0", "lab-study", "mcp"]
     }
   }
 }

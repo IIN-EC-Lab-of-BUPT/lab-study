@@ -1,8 +1,8 @@
 {
   "name": "lab-study",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "在 Claude Code 里读懂一个代码仓库：先说、再讲、再检验，记录你懂到第几档",
-  "author": { "name": "chameleonn4" },
-  "repository": "https://github.com/chameleonn4/lab-study",
-  "license": "MIT"
+  "author": { "name": "IIN-EC Lab of BUPT" },
+  "repository": "https://github.com/IIN-EC-Lab-of-BUPT/lab-study",
+  "license": "Apache-2.0"
 }

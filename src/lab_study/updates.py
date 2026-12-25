@@ -23,7 +23,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-REPO_URL = "https://github.com/chameleonn4/lab-study"
+REPO_URL = "https://github.com/IIN-EC-Lab-of-BUPT/lab-study"
 TAGS_URL = f"{REPO_URL}.git/info/refs?service=git-upload-pack"
 CACHE_NAME = "update-check.json"
 OPT_OUT_NAME = "no-update-check"

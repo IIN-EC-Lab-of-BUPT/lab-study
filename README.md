@@ -19,7 +19,7 @@
 把下面这句话发给 Claude Code、Codex 或 Antigravity：
 
 ```text
-按 https://github.com/chameleonn4/lab-study 的 README 里「给 Agent 的安装步骤」，帮我安装 lab-study 学习插件。
+按 https://github.com/IIN-EC-Lab-of-BUPT/lab-study 的 README 里「给 Agent 的安装步骤」，帮我安装 lab-study 学习插件。
 ```
 
 它会检查环境、装好插件，需要装 uv 时会先问你。装完新开一个会话就能用。
@@ -47,7 +47,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 **Claude Code**
 
 ```text
-/plugin marketplace add chameleonn4/lab-study
+/plugin marketplace add IIN-EC-Lab-of-BUPT/lab-study
 /plugin install lab-study@lab-study
 ```
 
@@ -56,29 +56,29 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 **Codex**
 
 ```text
-codex plugin marketplace add chameleonn4/lab-study
+codex plugin marketplace add IIN-EC-Lab-of-BUPT/lab-study
 ```
 
 然后在 Codex 里输入 `/plugins` 安装，新开会话生效，用 `$study` 开始。如果插件里的本地服务在 Codex 里没有启动，可以手动添加：
 
 ```text
-codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.3.0 lab-study mcp
+codex mcp add lab-study -- uvx --from git+https://github.com/IIN-EC-Lab-of-BUPT/lab-study@v0.4.0 lab-study mcp
 ```
 
 **Antigravity**
 
 ```text
-agy plugin install https://github.com/chameleonn4/lab-study
+agy plugin install https://github.com/IIN-EC-Lab-of-BUPT/lab-study
 ```
 
 装好后新开一个会话，说“学一下这个项目”开始。开会话时会自动注入上次的学习进度。
 
 **DeepSeek Harness（DSH）**
 
-桌面版：打开 **插件** 页，点 **添加插件**，填 `github:chameleonn4/lab-study`，安装后启用。命令行（`dsh web`）：
+桌面版：打开 **插件** 页，点 **添加插件**，填 `github:IIN-EC-Lab-of-BUPT/lab-study`，安装后启用。命令行（`dsh web`）：
 
 ```text
-dsh plugin --profile web add github:chameleonn4/lab-study
+dsh plugin --profile web add github:IIN-EC-Lab-of-BUPT/lab-study
 ```
 
 装好后重启 DSH、新开一个会话，说“学一下这个项目”，或用 `/study` 开始。DSH 没有开会话时自动注入进度的 hook，进度由 `study` 技能开场时读取。
@@ -101,20 +101,20 @@ dsh plugin --profile web add github:chameleonn4/lab-study
 2. **装插件。** 按你自己是哪个宿主选一组命令：
    - **Claude Code**（需要 2.1.337 及以上）：先运行 `claude --version`，版本低于 2.1.337 时请用户先升级 Claude Code，不要继续。版本够就运行：
      ```text
-     claude plugin marketplace add chameleonn4/lab-study
+     claude plugin marketplace add IIN-EC-Lab-of-BUPT/lab-study
      claude plugin install lab-study@lab-study
      ```
      第一条输出里的 `SSH not configured, cloning via HTTPS` 是正常提示，不是报错。装完运行 `claude plugin list`，看到 `lab-study@lab-study`、状态 `enabled` 就说明插件装好了。
-   - **Codex**（这一组还没实测）：运行 `codex plugin marketplace add chameleonn4/lab-study`，然后请用户在 Codex 里输入 `/plugins` 选择安装 lab-study。如果这条命令不存在或失败，改用后备方案：
+   - **Codex**（这一组还没实测）：运行 `codex plugin marketplace add IIN-EC-Lab-of-BUPT/lab-study`，然后请用户在 Codex 里输入 `/plugins` 选择安装 lab-study。如果这条命令不存在或失败，改用后备方案：
      ```text
-     codex mcp add lab-study -- uvx --from git+https://github.com/chameleonn4/lab-study@v0.3.0 lab-study mcp
+     codex mcp add lab-study -- uvx --from git+https://github.com/IIN-EC-Lab-of-BUPT/lab-study@v0.4.0 lab-study mcp
      ```
      再把本仓库的 `skills/study/` 目录复制到用户项目的 `.agents/skills/study/`。
-   - **Antigravity**：运行 `agy plugin install https://github.com/chameleonn4/lab-study`，再运行 `agy plugin list`，看到 `lab-study (enabled, …)`、组件为 1 skill、1 MCP server、1 hook 就说明装好了。
+   - **Antigravity**：运行 `agy plugin install https://github.com/IIN-EC-Lab-of-BUPT/lab-study`，再运行 `agy plugin list`，看到 `lab-study (enabled, …)`、组件为 1 skill、1 MCP server、1 hook 就说明装好了。
 
 3. **预先下载依赖。** 运行下面的命令，让第一次开会话时不用等下载（首次一般几秒到半分钟，看网速）：
    ```text
-   uvx --from git+https://github.com/chameleonn4/lab-study@v0.3.0 lab-study --help
+   uvx --from git+https://github.com/IIN-EC-Lab-of-BUPT/lab-study@v0.4.0 lab-study --help
    ```
    能看到 `mcp` 和 `hook` 两个子命令就说明装好了。
 
@@ -128,10 +128,12 @@ dsh plugin --profile web add github:chameleonn4/lab-study
 |---|---|---|
 | Claude Code | `claude plugin marketplace update lab-study`，再 `claude plugin update lab-study@lab-study` | 默认关。想开就运行 `/plugin`，在 **Marketplaces** 里选 lab-study 打开 |
 | Codex | `codex plugin marketplace upgrade lab-study` | 新版 Codex 启动时会自动更新从 Git 添加的市场 |
-| Antigravity | 重新运行 `agy plugin install https://github.com/chameleonn4/lab-study` | 没有 |
+| Antigravity | 重新运行 `agy plugin install https://github.com/IIN-EC-Lab-of-BUPT/lab-study` | 没有 |
 | DeepSeek Harness | 在插件页或 dsh-market 里点更新 | 默认关 |
 
 只复制了 `skills/study/` 的话，要自己重新复制一次。用 `codex mcp add` 手动添加的，要把命令里的版本号改成新版再添加一次。0.2.0 及更早的版本没有提醒功能，需要手动更新一次。
+
+仓库原来在 `chameleonn4/lab-study`，0.4.0 起迁到 `IIN-EC-Lab-of-BUPT/lab-study`。旧地址会自动跳转，已经装好的不用重装，按上表更新即可。
 
 **提醒是怎么查的。** 本地服务启动时在后台读取本仓库在 GitHub 上的公开标签列表，每天最多一次，不发送学习记录、代码或项目信息。查不到就跳过。结果缓存在 `~/.lab-study/update-check.json`，所以刚发布的新版可能下一次开会话才提醒。
 
@@ -191,8 +193,10 @@ uvx --from . lab-study mcp
 
 ## 现状
 
-0.3.0，早期试用版。0.3.0 支持 Antigravity，新增新版本提醒；0.2.0 新增四种提问风格；题后反馈里学生嫌“没用”或“太抠细节”的题，下次开会话会提醒宿主避开。目前只对 Python 代码做符号级解析，其他语言按行处理。实验室共享路线和踩坑记录（目标仓库里的 `.study/` 目录）已设计，暂未实现。
+0.4.0，早期试用版。0.4.0 起仓库迁到实验室组织，许可证改为 Apache 2.0，功能没有变化；0.3.0 支持 Antigravity，新增新版本提醒；0.2.0 新增四种提问风格；题后反馈里学生嫌“没用”或“太抠细节”的题，下次开会话会提醒宿主避开。目前只对 Python 代码做符号级解析，其他语言按行处理。实验室共享路线和踩坑记录（目标仓库里的 `.study/` 目录）已设计，暂未实现。
 
 ## 许可证
 
-[MIT](LICENSE)
+[Apache License 2.0](LICENSE)，版权声明见 [NOTICE](NOTICE)。0.3.0 及更早的版本以 MIT 许可证发布。
+
+由[北京邮电大学电子工程学院智能信息网络与电磁兼容实验室](https://github.com/IIN-EC-Lab-of-BUPT)发布，主要开发者：[chameleonn4](https://github.com/chameleonn4)。

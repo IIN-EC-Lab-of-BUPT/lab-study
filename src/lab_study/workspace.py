@@ -5,7 +5,7 @@ MCP 工具收到的路径都来自模型，可能是编造的、带 `..` 的，�
 
 1. `safe_repo_path`：把“仓库内相对路径”变成真实文件路径，越界、密钥、二进制文件一律拒绝。
 2. `iter_repo_files`：列出仓库里值得读的源码和文档，跳过虚拟环境、缓存、构建产物和被
-   `.gitignore` 忽略的目录。
+   `.gitignore` 忽略的目录，以及仓库里的 git worktree（同一份代码的副本，见 `_is_git_worktree`）。
 3. `read_repo_text` / `read_snippet`：经过安全检查后读文件全文或一段行号窗口。
 
 另有 `resolve_repo_root`：从任意目录往上找到 git 仓库根目录。
@@ -233,6 +233,29 @@ def _is_gitignored_relative(relative: Path, root_dirs: set[str], any_dirs: set[s
     return False
 
 
+def _is_git_worktree(directory: Path) -> bool:
+    """这个目录是不是 git worktree，也就是同一个仓库在另一个分支上的副本。
+
+    Agent 常把 worktree 建在仓库里面（比如 `.claude/worktrees/`）。把副本也扫进来，
+    同一个文件会出现好几遍，重要性排序和路线候选都会被带偏。
+    worktree 根目录的 `.git` 是一个文件，内容是 `gitdir: <主仓库>/.git/worktrees/<名字>`。
+    子模块的 `.git` 也是文件，但指向 `.git/modules/<路径>`，它是项目的一部分，不跳过。
+    """
+
+    marker = directory / ".git"
+    try:
+        if not marker.is_file():
+            return False
+        with marker.open(encoding="utf-8", errors="ignore") as file:
+            first_line = file.readline(2000)
+    except OSError:
+        return False
+    key, _, target = first_line.partition(":")
+    parts = target.strip().replace("\\", "/").rstrip("/").split("/")
+    # 子模块放在 worktrees/ 目录下时，会指向 .git/modules/worktrees/<名字>，要排除掉。
+    return key == "gitdir" and len(parts) >= 3 and parts[-2] == "worktrees" and parts[-3] != "modules"
+
+
 def iter_repo_files(root: str | Path) -> Iterator[tuple[str, Path]]:
     """按广度优先列出仓库文件，产出 (相对路径, 真实路径)。
 
@@ -295,7 +318,7 @@ def iter_repo_files(root: str | Path) -> Iterator[tuple[str, Path]]:
                 or _is_gitignored_relative(relative, root_ignored, any_ignored)
             ):
                 continue
-            if _is_link(child):
+            if _is_link(child) or _is_git_worktree(child):
                 continue
             try:
                 resolved = child.resolve(strict=True)

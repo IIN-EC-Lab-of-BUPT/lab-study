@@ -1,6 +1,8 @@
 """workspace.py 的离线测试：安全边界、文件列表、读代码片段。"""
 
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -104,6 +106,49 @@ class WorkspaceFilesTest(unittest.TestCase):
         ((relative, path),) = list(workspace.iter_repo_files(root))
         self.assertEqual(relative, "a.py")
         self.assertEqual(path.read_text(encoding="utf-8"), "x = 1\n")
+
+
+class GitWorktreeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve() / "repo"
+        self.root.mkdir()
+        (self.root / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    def listed(self, root=None):
+        return [relative for relative, _ in workspace.iter_repo_files(root or self.root)]
+
+    def test_only_worktree_copies_are_skipped(self):
+        cases = {  # .git 文件的内容 -> 目录里的代码该不该列出来
+            "gitdir: D:/repo/.git/worktrees/feature": False,
+            "gitdir: D:\\repo\\.git\\worktrees\\feature\n": False,
+            "gitdir: ../../.git/worktrees/feature\n": False,  # git 也支持相对路径
+            "gitdir: ../.git/modules/copy\n": True,  # 子模块是项目的一部分
+            "gitdir: ../.git/modules/worktrees/copy\n": True,  # 恰好放在 worktrees/ 下的子模块
+            "not a git file": True,
+            "": True,
+        }
+        (self.root / "copy").mkdir()
+        (self.root / "copy" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        for content, kept in cases.items():
+            with self.subTest(content=content):
+                (self.root / "copy" / ".git").write_text(content, encoding="utf-8")
+                self.assertEqual(self.listed(), ["app.py", "copy/app.py"] if kept else ["app.py"])
+
+    @unittest.skipUnless(shutil.which("git"), "需要 git")
+    def test_real_worktree_inside_the_repo(self):
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                           check=True, capture_output=True)
+
+        git("init", "-q")
+        git("add", "app.py")
+        git("commit", "-q", "-m", "init")
+        git("worktree", "add", "-q", ".claude/worktrees/feature", "-b", "feature")
+        self.assertEqual(self.listed(), ["app.py"])
+        # 学生直接在 worktree 里开会话时，它就是项目本身，照常扫描
+        self.assertEqual(self.listed(self.root / ".claude" / "worktrees" / "feature"), ["app.py"])
 
 
 class ReadSnippetTest(unittest.TestCase):

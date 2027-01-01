@@ -59,14 +59,14 @@
      第一条输出里的 `SSH not configured, cloning via HTTPS` 是正常提示，不是报错。装完运行 `claude plugin list`，看到 `lab-study@lab-study`、状态 `enabled` 就说明插件装好了。
    - **Codex**（这一组还没实测）：运行 `codex plugin marketplace add IIN-EC-Lab-of-BUPT/lab-study`，然后请用户在 Codex 里输入 `/plugins` 选择安装 lab-study。如果这条命令不存在或失败，改用后备方案：
      ```text
-     codex mcp add lab-study -- uvx --from git+https://github.com/IIN-EC-Lab-of-BUPT/lab-study@v0.4.0 lab-study mcp
+     codex mcp add lab-study -- uvx --from git+https://github.com/IIN-EC-Lab-of-BUPT/lab-study@v0.5.0 lab-study mcp
      ```
      再把本仓库 `skills/` 下的 `study/` 和 `interview/` 两个目录复制到用户项目的 `.agents/skills/`。
    - **Antigravity**：运行 `agy plugin install https://github.com/IIN-EC-Lab-of-BUPT/lab-study`，再运行 `agy plugin list`，看到 `lab-study (enabled, …)`、组件为 2 skills、1 MCP server、1 hook 就说明装好了。
 
 3. **预先下载依赖。** 运行下面的命令，让第一次开会话时不用等下载（首次一般几秒到半分钟，看网速）：
    ```text
-   uvx --from git+https://github.com/IIN-EC-Lab-of-BUPT/lab-study@v0.4.0 lab-study --help
+   uvx --from git+https://github.com/IIN-EC-Lab-of-BUPT/lab-study@v0.5.0 lab-study --help
    ```
    能看到 `mcp` 和 `hook` 两个子命令就说明装好了。
 
@@ -94,7 +94,7 @@
 
 ## 现状
 
-0.4.0，早期试用版。目前只对 Python 代码做符号级解析，其他语言按行处理。内部结构和开发方法见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+0.5.0，早期试用版。目前只对 Python 代码做符号级解析，其他语言按行处理。内部结构和开发方法见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ## 许可证
 

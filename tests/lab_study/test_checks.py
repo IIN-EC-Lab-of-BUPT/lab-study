@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from lab_study.checks import (
+    MAX_POINTS,
     MAX_PROBES,
     QUESTION_TYPES,
     TIER_QUESTION_TYPES,
@@ -81,7 +82,7 @@ class BaselineTest(RepoTestCase):
             for qtype in qtypes
         }
         self.assertEqual(len(set(prompts.values())), len(prompts))
-        self.assertEqual({q for _, q in prompts}, set(QUESTION_TYPES))  # 每种题型都分到了某一档
+        self.assertEqual({q for _, q in prompts}, set(QUESTION_TYPES) - {"knowledge"})  # 除了不分档的八股，每种题型都分到了某一档
         self.assertIn("service.py", prompts[(3, "change_impact")])  # 调用方要不要跟着改
         self.assertNotIn("第 4–8 行", prompts[(1, "locate_responsibility")])  # 第 1 档不扣细节
 
@@ -195,6 +196,26 @@ class ProbeTest(RepoTestCase):
         diagnosis = check.submit("它会保存名字", verdict(2))["diagnosis"]
         self.assertEqual(diagnosis["mastery_status"], "needs_review")
         self.assertEqual(len(diagnosis["confused_concepts"]), 1)
+
+    def test_confusions_in_a_wrong_format_are_rejected_not_dropped(self):
+        for bad in (["报错 vs 走默认值"], "报错 vs 走默认值", [{"clarification": "没写 pair"}]):
+            with self.subTest(bad=bad):
+                check = self.check()
+                with self.assertRaisesRegex(ValueError, "confused_concepts"):
+                    check.submit("它会保存名字", {**verdict(2), "confused_concepts": bad})
+                self.assertEqual(check.status, "open")
+                with self.assertRaisesRegex(ValueError, "common_misconceptions"):
+                    self.check(rubric={**GOOD_RUBRIC, "common_misconceptions": bad})
+
+    def test_strengths_are_never_invented(self):
+        diagnosis = self.check().submit("这个我还真不知道", {"score": 1})["diagnosis"]
+        self.assertEqual(diagnosis["strengths"], [])
+
+    def test_too_many_points_are_rejected_not_cut(self):
+        points = [f"第 {i} 步要先校验再写入" for i in range(MAX_POINTS + 1)]
+        with self.assertRaises(ValueError):
+            self.check(rubric={"must_cover_points": points})
+        self.assertEqual(len(self.check(rubric={"must_cover_points": points[1:]}).rubric["must_cover_points"]), MAX_POINTS)
 
     def test_evaluated_check_is_closed(self):
         check = self.check()

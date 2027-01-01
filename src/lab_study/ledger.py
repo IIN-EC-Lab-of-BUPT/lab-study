@@ -4,16 +4,20 @@
 sqlite3 是 Python 自带的标准库，学生不用装数据库，也不用配置。
 Claude Code 和 Codex 用的是同一份账本，因为都放在用户目录下。
 
-五张表来自旧 `web_app.py` 的 `Registry`（`workspace_id` 换成 `repo_id`），另加一张偏好表：
+前五张表来自旧 `web_app.py` 的 `Registry`（`workspace_id` 换成 `repo_id`），其余是新增的：
 
 | 表 | 一行是什么 |
 |---|---|
-| `repos` | 一个仓库。键是 `repo_identity` 算出的仓库标识 |
+| `repos` | 一个仓库。键是 `repo_identity` 算出的仓库标识；`tree_shown` 是上次给学生看学习树时的样子，用来判断有没有变化 |
 | `routes`、`route_steps` | 宿主模型挑好、学生确认过的个人路线，以及每一步的完成情况 |
 | `checks` | 一道检验题，整道题（含隐藏评分标准）以 JSON 存在 `check_json` |
 | `check_attempts` | 每次回答的原文和结果（追问或出结论） |
 | `mastery_records` | 每个概念一条：最近一次的结果，以及**已通过的最高档** |
-| `preferences` | 学生的个人偏好，目前只有提问风格（`style`），跨仓库通用 |
+| `preferences` | 学生的个人偏好，跨仓库通用：学习风格（`style`）和面试风格（`interview_style`） |
+| `interviews` | 一场面试：风格、约定聊几个话题、进行中还是已结束。这场问过的题靠 `checks.interview_id` 关联 |
+| `knowledge_records` | 每个八股知识点一条：最近一次的结果，以及是从哪段代码引出来的 |
+
+**八股为什么单独一张表。** 掌握记录挂在代码上，代码改了要提醒复核；八股是通用知识，和代码改没改无关，也不分档。
 
 **为什么记“已通过的最高档”。** 第 2 档讲得清不代表扛得住第 3 档的追问。
 账本记住最高档，下次就能推荐“该挑战第几档”，而不是从头问起。
@@ -52,21 +56,22 @@ from typing import Any, Iterator, Mapping
 
 from .anchors import SmartAnchor, resolve_anchor_drift, validate_anchor
 from .checks import MASTERY_SCORE, TIERS, Check
+from .interviews import build_recap
 
 DEFAULT_LEDGER_PATH = Path.home() / ".lab-study" / "ledger.sqlite"
-SCHEMA_VERSION = 2  # 2：新增 preferences 表
+SCHEMA_VERSION = 3  # 2：新增 preferences 表；3：新增 interviews、knowledge_records 表，以及 _migrate 里补的列
 ROUTE_LAYERS = ("overview", "deep_dive")
 FEEDBACK_RATINGS = ("useful", "not_useful", "too_detailed")
 FEEDBACK_EVERY = 3  # 每出结论 3 道题，提醒问一次题后反馈
 FEEDBACK_LABELS = {"useful": "有用", "not_useful": "没用", "too_detailed": "太抠细节"}
 FEEDBACK_WINDOW = 5  # 开场看最近几条反馈，从中挑出“没用 / 太抠细节”提醒宿主调整出题
-STYLES = {  # 提问风格：只改说话方式，不改档位、评分、追问和线索的规则
-    "mentor": "带教导师",
-    "friendly_interviewer": "友善面试官",
-    "pressure_interviewer": "压力面试官",
-    "peer_review": "同事讨论",
+# 提问风格：只改说话方式，不改档位、评分、追问和线索的规则。学习和面试各有两种，分开记。
+MODE_STYLES = {
+    "study": {"mentor": "带教导师", "peer_review": "同事讨论"},
+    "interview": {"friendly_interviewer": "友善面试官", "pressure_interviewer": "压力面试官"},
 }
-DEFAULT_STYLE = "mentor"
+STYLE_KEYS = {"study": "style", "interview": "interview_style"}  # 在 preferences 表里的键
+STYLES = {style: label for styles in MODE_STYLES.values() for style, label in styles.items()}
 STATUS_SUMMARY_LIMIT = 1500  # study_status 摘要的最大字数
 
 SCHEMA = """
@@ -74,7 +79,8 @@ CREATE TABLE IF NOT EXISTS repos (
     repo_id TEXT PRIMARY KEY,
     last_path TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    last_used_at TEXT NOT NULL
+    last_used_at TEXT NOT NULL,
+    tree_shown TEXT
 );
 CREATE TABLE IF NOT EXISTS routes (
     route_id TEXT PRIMARY KEY,
@@ -116,7 +122,8 @@ CREATE TABLE IF NOT EXISTS checks (
     feedback_rating TEXT,
     feedback_note TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    interview_id TEXT
 );
 CREATE TABLE IF NOT EXISTS check_attempts (
     attempt_id TEXT PRIMARY KEY,
@@ -151,6 +158,26 @@ CREATE TABLE IF NOT EXISTS preferences (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS interviews (
+    interview_id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE CASCADE,
+    style TEXT NOT NULL,
+    topic_count INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS knowledge_records (
+    repo_id TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE CASCADE,
+    topic TEXT NOT NULL,
+    status TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    missing_json TEXT NOT NULL DEFAULT '[]',
+    confusions_json TEXT NOT NULL DEFAULT '[]',
+    origin_key TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo_id, topic)
+);
 CREATE INDEX IF NOT EXISTS idx_routes_repo ON routes(repo_id, active);
 CREATE INDEX IF NOT EXISTS idx_steps_route ON route_steps(route_id, step_order);
 CREATE INDEX IF NOT EXISTS idx_checks_repo ON checks(repo_id, created_at);
@@ -172,6 +199,18 @@ def concept_key(anchor: SmartAnchor) -> str:
     """概念统一写成 `path::symbol`，例如 `train.py::main`。"""
 
     return f"{anchor.path}::{anchor.symbol}"
+
+
+def check_key(check: Check) -> str:
+    """一道题在 `checks.concept_key` 里的写法：项目题是 `path::symbol`，八股题是 `knowledge::知识点`。"""
+
+    return f"knowledge::{check.knowledge}" if check.knowledge else concept_key(check.anchor)
+
+
+def describe_check(key: str, tier: int) -> str:
+    """给人看的题目名称，例如 `train.py::main 第 2 档` 或 `八股“事务隔离”`。"""
+
+    return f"八股“{key.removeprefix('knowledge::')}”" if tier == 0 else f"{key} 第 {tier} 档"
 
 
 # ---------------------------------------------------------------- 仓库标识
@@ -247,12 +286,15 @@ def _anchor_info(row: Mapping[str, Any], root: Path | None) -> dict[str, Any]:
 
 
 def _recommended_tier(status: str, tier: int, passed_tier: int, drifted: bool) -> int | None:
-    """下次建议问第几档：代码变了就复核已通过的档；上次没过就重来这一档；否则挑战下一档。"""
+    """下次建议问第几档：代码变了就复核已通过的档；上次没过就重来这一档；否则挑战下一档。
+
+    上次是跳档问的（比如第 1 档还没通过就问了第 2 档），就从还没通过的最低一档补起。
+    """
 
     if drifted and passed_tier:
         return passed_tier
     if status != "mastered":
-        return tier
+        return min(tier, passed_tier + 1)
     return passed_tier + 1 if passed_tier < max(TIERS) else None
 
 
@@ -279,6 +321,18 @@ def _format_mastery(row: Mapping[str, Any], root: Path | None) -> dict[str, Any]
     }
 
 
+def _format_knowledge(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "topic": row["topic"],
+        "status": row["status"],
+        "score": int(row["score"]),
+        "missing_points": json.loads(row["missing_json"]),
+        "confusions": json.loads(row["confusions_json"]),
+        "origin_key": row["origin_key"],  # 从哪段代码引出来的
+        "updated_at": row["updated_at"],
+    }
+
+
 def _next_passed_tier(passed_tier: int, tier: int, mastered: bool) -> int:
     """这次在第 `tier` 档的结果，怎么改“已通过的最高档”。
 
@@ -301,7 +355,32 @@ class Ledger:
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")  # 允许一边读一边写
             db.executescript(SCHEMA)
+            self._migrate(db)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    @staticmethod
+    def _migrate(db: sqlite3.Connection) -> None:
+        """把旧账本补到现在的结构。
+
+        每次打开都跑，所以每一步都要能重复执行。不看 `user_version`：
+        学生电脑上可能同时有旧版插件（比如只更新了其中一个宿主），它会把版本号写回去。
+        """
+
+        for table, column in (("checks", "interview_id"), ("repos", "tree_shown")):
+            if column in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+                continue
+            try:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc):  # 两个宿主同时启动时，另一个可能刚好先加上了
+                    raise
+        db.execute("CREATE INDEX IF NOT EXISTS idx_checks_interview ON checks(interview_id)")
+        # 旧版只有一个 style，里面可能是面试官风格：挪到面试那边，学习回到默认的带教导师。
+        row = db.execute("SELECT value, updated_at FROM preferences WHERE key = 'style'").fetchone()
+        if row and row["value"] in MODE_STYLES["interview"]:
+            db.execute("INSERT OR REPLACE INTO preferences(key, value, updated_at) VALUES ('interview_style', ?, ?)",
+                       (row["value"], row["updated_at"]))
+            db.execute("DELETE FROM preferences WHERE key = 'style'")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -334,6 +413,17 @@ class Ledger:
                 (repo_id, root.as_posix(), now, now),
             )
         return repo_id
+
+    def tree_shown(self, repo_id: str) -> str | None:
+        """上次给学生看学习树时的样子（`tree.fingerprint` 的结果）；没看过为 None。"""
+
+        with self._connect() as db:
+            row = db.execute("SELECT tree_shown FROM repos WHERE repo_id = ?", (repo_id,)).fetchone()
+        return row["tree_shown"] if row else None
+
+    def mark_tree_shown(self, repo_id: str, fingerprint: str) -> None:
+        with self._connect() as db:
+            db.execute("UPDATE repos SET tree_shown = ? WHERE repo_id = ?", (fingerprint, repo_id))
 
     # ---------------------------------------------------------------- 路线
 
@@ -377,6 +467,10 @@ class Ledger:
 
     def _route_view(self, db: sqlite3.Connection, route: sqlite3.Row, root: Path) -> dict[str, Any]:
         rows = db.execute("SELECT * FROM route_steps WHERE route_id = ? ORDER BY step_order", (route["route_id"],)).fetchall()
+        # 两种情况都算完成：按这一步出的题通过了（status 列），或者这个概念本身通过过任意一档。
+        # 后一种包括直接出的题和面试里的题，它们没有 step_id，只看 status 会出现“已通过却显示未完成”。
+        passed = {row["concept_key"] for row in db.execute(
+            "SELECT concept_key FROM mastery_records WHERE repo_id = ? AND passed_tier > 0", (route["repo_id"],))}
         steps = []
         for row in rows:
             info = _anchor_info(row, root)
@@ -392,7 +486,7 @@ class Ledger:
                 "title": row["title"],
                 "note": row["note"],
                 "concept_key": row["concept_key"],
-                "status": row["status"],
+                "status": "completed" if row["concept_key"] in passed else row["status"],
                 **info,
             })
         completed = sum(step["status"] == "completed" for step in steps)
@@ -441,7 +535,8 @@ class Ledger:
 
     # ---------------------------------------------------------------- 检验
 
-    def save_check(self, repo_id: str, check: Check, *, step_id: str | None = None) -> str:
+    def save_check(self, repo_id: str, check: Check, *, step_id: str | None = None,
+                   interview_id: str | None = None) -> str:
         """保存一道新出的题，返回 `check_id`。给了 `step_id` 时，这道题通过会把路线的这一步打勾。"""
 
         route_id = None
@@ -460,11 +555,11 @@ class Ledger:
             db.execute(
                 """
                 INSERT INTO checks(check_id, repo_id, concept_key, route_id, step_id, tier, question_type,
-                    status, check_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, check_json, created_at, updated_at, interview_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (check_id, repo_id, concept_key(check.anchor), route_id, step_id, check.tier, check.question_type,
-                 check.status, json.dumps(check.to_dict(), ensure_ascii=False), now, now),
+                (check_id, repo_id, check_key(check), route_id, step_id, check.tier, check.question_type,
+                 check.status, json.dumps(check.to_dict(), ensure_ascii=False), now, now, interview_id),
             )
         return check_id
 
@@ -488,7 +583,8 @@ class Ledger:
         """记下一次回答。`outcome` 是 `Check.submit` 的返回值。
 
         出结论时：更新掌握记录（含已通过的最高档），通过了还会把对应的路线步骤打勾。
-        返回更新后的掌握记录（追问时为 None）和 `feedback_due`（该不该问题后反馈）。
+        返回更新后的掌握记录（追问时为 None）和 `feedback_due`（该不该问题后反馈，面试中不问）。
+        八股题更新的是 `knowledge_records`，不动代码的掌握记录。
         """
 
         now = utc_now()
@@ -512,6 +608,10 @@ class Ledger:
                 return {"mastery": None, "feedback_due": False}
 
             mastered = int(diagnosis["score"]) >= MASTERY_SCORE
+            if check.knowledge:
+                record = self._upsert_knowledge(db, meta["repo_id"], check, diagnosis, mastered, now)
+                due = not check.interview and self._feedback_due(db, meta["repo_id"])
+                return {"mastery": None, "knowledge": record, "feedback_due": due}
             key = concept_key(check.anchor)
             old = db.execute(
                 "SELECT passed_tier FROM mastery_records WHERE repo_id = ? AND concept_key = ?", (meta["repo_id"], key)
@@ -534,7 +634,7 @@ class Ledger:
             row = db.execute(
                 "SELECT * FROM mastery_records WHERE repo_id = ? AND concept_key = ?", (meta["repo_id"], key)
             ).fetchone()
-            due = self._feedback_due(db, meta["repo_id"])
+            due = not check.interview and self._feedback_due(db, meta["repo_id"])
         return {"mastery": _format_mastery(row, None), "feedback_due": due}
 
     @staticmethod
@@ -560,14 +660,158 @@ class Ledger:
             {"repo_id": repo_id, "key": key, **fields, **anchor.to_dict(), "now": now},
         )
 
+    @staticmethod
+    def _upsert_knowledge(db: sqlite3.Connection, repo_id: str, check: Check, diagnosis: Mapping[str, Any],
+                          mastered: bool, now: str) -> dict[str, Any]:
+        """写一条八股记录，以最近一次的结果为准。"""
+
+        db.execute(
+            "INSERT OR REPLACE INTO knowledge_records(repo_id, topic, status, score, missing_json, confusions_json,"
+            " origin_key, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (repo_id, check.knowledge, "mastered" if mastered else "needs_review", int(diagnosis["score"]),
+             json.dumps(diagnosis.get("missing_points") or [], ensure_ascii=False),
+             json.dumps(diagnosis.get("confused_concepts") or [], ensure_ascii=False),
+             concept_key(check.anchor), now),
+        )
+        row = db.execute(
+            "SELECT * FROM knowledge_records WHERE repo_id = ? AND topic = ?", (repo_id, check.knowledge)
+        ).fetchone()
+        return _format_knowledge(row)
+
+    def list_knowledge(self, repo_id: str, *, needs_review_only: bool = False) -> list[dict[str, Any]]:
+        """八股记录，最近更新的在前。"""
+
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM knowledge_records WHERE repo_id = ? ORDER BY updated_at DESC, rowid DESC", (repo_id,)
+            ).fetchall()
+        return [_format_knowledge(row) for row in rows if not needs_review_only or row["status"] != "mastered"]
+
+    # ---------------------------------------------------------------- 面试
+
+    def start_interview(self, repo_id: str, style: str, topic_count: int) -> dict[str, Any]:
+        """开一场面试。同一个仓库同时只有一场：之前没结束的那场标为放弃，已经答完的题仍算数。"""
+
+        interview_id = str(uuid.uuid4())
+        with self._connect() as db:
+            abandoned = db.execute(
+                "UPDATE interviews SET status = 'abandoned', finished_at = ? WHERE repo_id = ? AND status = 'active'",
+                (utc_now(), repo_id),
+            ).rowcount
+            db.execute(
+                "INSERT INTO interviews(interview_id, repo_id, style, topic_count, created_at) VALUES (?, ?, ?, ?, ?)",
+                (interview_id, repo_id, style, topic_count, utc_now()),
+            )
+        return {"interview_id": interview_id, "abandoned_previous": bool(abandoned)}
+
+    def _interview_row(self, db: sqlite3.Connection, repo_id: str, interview_id: str) -> sqlite3.Row:
+        row = db.execute(
+            "SELECT * FROM interviews WHERE interview_id = ? AND repo_id = ?", (interview_id, repo_id)
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"这个仓库没有面试 {interview_id}。")
+        return row
+
+    def check_interview_slot(self, repo_id: str, interview_id: str, key: str) -> None:
+        """出面试题之前把关：面试还在进行，而且没有超出约定的话题数。`key` 为空表示八股题，不占话题数。"""
+
+        with self._connect() as db:
+            row = self._interview_row(db, repo_id, interview_id)
+            topics = self._interview_topics(db, interview_id)
+        if row["status"] != "active":
+            raise ValueError("这场面试已经结束，想继续请用 start_interview 开新的一场。")
+        if key and key not in topics and len(topics) >= row["topic_count"]:
+            raise ValueError(f"约定的 {row['topic_count']} 个话题都聊过了，请调用 finish_interview 给复盘。")
+
+    @staticmethod
+    def _interview_topics(db: sqlite3.Connection, interview_id: str) -> list[str]:
+        """这场面试已经聊过的项目话题，按先后顺序。"""
+
+        rows = db.execute(
+            "SELECT concept_key FROM checks WHERE interview_id = ? AND tier > 0 GROUP BY concept_key ORDER BY MIN(rowid)",
+            (interview_id,),
+        ).fetchall()
+        return [row["concept_key"] for row in rows]
+
+    def active_interview(self, repo_id: str) -> dict[str, Any] | None:
+        """进行中的面试和进度，用于会话中断或上下文压缩之后接着问。"""
+
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM interviews WHERE repo_id = ? AND status = 'active' ORDER BY rowid DESC LIMIT 1", (repo_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            topics = self._interview_topics(db, row["interview_id"])
+            pending = db.execute(
+                "SELECT check_id, check_json FROM checks WHERE interview_id = ? AND status != 'evaluated'"
+                " ORDER BY rowid DESC LIMIT 1",
+                (row["interview_id"],),
+            ).fetchone()
+        return {
+            "interview_id": row["interview_id"],
+            "style": row["style"],
+            "label": STYLES.get(row["style"], row["style"]),
+            "topic_count": row["topic_count"],
+            "topics_started": topics,
+            "pending_check": pending and {
+                "check_id": pending["check_id"], "prompt": json.loads(pending["check_json"])["prompt"]},
+            "created_at": row["created_at"],
+        }
+
+    def finish_interview(self, repo_id: str, interview_id: str) -> dict[str, Any]:
+        """结束面试并返回复盘。重复调用没有副作用，返回同一份复盘。"""
+
+        with self._connect() as db:
+            self._interview_row(db, repo_id, interview_id)
+            db.execute(
+                "UPDATE interviews SET status = 'finished', finished_at = ? WHERE interview_id = ? AND status = 'active'",
+                (utc_now(), interview_id),
+            )
+        return self.interview_recap(repo_id, interview_id)
+
+    def interview_recap(self, repo_id: str, interview_id: str = "") -> dict[str, Any]:
+        """某一场面试的复盘；不给 `interview_id` 时取最近结束的一场。没出结论的题不算。"""
+
+        with self._connect() as db:
+            if interview_id:
+                row = self._interview_row(db, repo_id, interview_id)
+            else:
+                row = db.execute(
+                    "SELECT * FROM interviews WHERE repo_id = ? AND status = 'finished' ORDER BY rowid DESC LIMIT 1",
+                    (repo_id,),
+                ).fetchone()
+            if row is None:
+                raise ValueError("这个仓库还没有结束过的面试。")
+            if row["status"] == "active":
+                raise ValueError("这场面试还没结束，先调用 finish_interview 再看复盘。")
+            checks = db.execute(
+                "SELECT concept_key, check_json FROM checks WHERE interview_id = ? AND status = 'evaluated' ORDER BY rowid",
+                (row["interview_id"],),
+            ).fetchall()
+            titles = {step["concept_key"]: step["title"] for step in db.execute(  # 同一概念以最新路线的名字为准
+                "SELECT concept_key, title FROM route_steps JOIN routes USING (route_id) WHERE repo_id = ?"
+                " ORDER BY routes.rowid", (repo_id,))}
+        return {
+            "interview_id": row["interview_id"],
+            "style": row["style"],
+            "label": STYLES.get(row["style"], row["style"]),
+            "status": row["status"],
+            "topic_count": row["topic_count"],
+            "created_at": row["created_at"],
+            "finished_at": row["finished_at"],
+            **build_recap(((c["concept_key"], Check.from_dict(json.loads(c["check_json"]))) for c in checks), titles),
+        }
+
     # ---------------------------------------------------------------- 题后反馈
 
     @staticmethod
     def _feedback_due(db: sqlite3.Connection, repo_id: str) -> bool:
-        """上一次反馈之后，又出结论了 FEEDBACK_EVERY 道题，就该问一次。"""
+        """上一次反馈之后，又出结论了 FEEDBACK_EVERY 道题，就该问一次。面试里的题不算。"""
 
         rows = db.execute(
-            "SELECT feedback_rating FROM checks WHERE repo_id = ? AND status = 'evaluated' ORDER BY rowid DESC",
+            "SELECT feedback_rating FROM checks WHERE repo_id = ? AND status = 'evaluated' AND interview_id IS NULL"
+            " ORDER BY rowid DESC",
             (repo_id,),
         ).fetchall()
         since_last = 0
@@ -608,24 +852,29 @@ class Ledger:
 
     # ---------------------------------------------------------------- 提问风格
 
-    def get_style(self) -> dict[str, Any]:
-        """学生选的提问风格；没选过时是默认的带教导师。"""
+    def get_style(self, mode: str = "study") -> dict[str, Any]:
+        """学生在这个模式（`study` 学习 / `interview` 面试）选的提问风格；没选过时用第一种。"""
 
+        styles = MODE_STYLES[mode]
         with self._connect() as db:
-            row = db.execute("SELECT value FROM preferences WHERE key = 'style'").fetchone()
-        style = row["value"] if row and row["value"] in STYLES else DEFAULT_STYLE
-        return {"style": style, "label": STYLES[style], "chosen": bool(row)}
+            row = db.execute("SELECT value FROM preferences WHERE key = ?", (STYLE_KEYS[mode],)).fetchone()
+        chosen = bool(row) and row["value"] in styles
+        style = row["value"] if chosen else next(iter(styles))
+        return {"style": style, "label": styles[style], "chosen": chosen}
 
     def set_style(self, style: str) -> dict[str, Any]:
-        if style not in STYLES:
+        """记下提问风格。属于学习还是面试由风格本身决定，两边互不影响。"""
+
+        mode = next((mode for mode, styles in MODE_STYLES.items() if style in styles), None)
+        if mode is None:
             raise ValueError(f"style 只能是 {'、'.join(f'{k}（{v}）' for k, v in STYLES.items())}。")
         with self._connect() as db:
             db.execute(
-                "INSERT INTO preferences(key, value, updated_at) VALUES ('style', ?, ?)"
+                "INSERT INTO preferences(key, value, updated_at) VALUES (?, ?, ?)"
                 " ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                (style, utc_now()),
+                (STYLE_KEYS[mode], style, utc_now()),
             )
-        return self.get_style()
+        return {**self.get_style(mode), "mode": mode}
 
     # ---------------------------------------------------------------- 掌握记录
 
@@ -695,8 +944,8 @@ class Ledger:
     # ---------------------------------------------------------------- 汇总
 
     def study_status(self, repo_id: str, root: str | Path) -> dict[str, Any]:
-        """开场用的进度：当前路线和下一步、提问风格、最近的负面反馈、最近 3 次检验、
-        最多 5 个待复核概念、代码已变的概念数，外加一段摘要。"""
+        """开场用的进度：没结束的面试、当前路线和下一步、提问风格、最近的负面反馈、最近 3 次检验、
+        最多 5 个待复核概念和 5 个待复核八股、代码已变的概念数，外加一段摘要。"""
 
         route = self.active_route(repo_id, root)
         mastery = self.list_mastery(repo_id, root)
@@ -710,34 +959,43 @@ class Ledger:
         drifted = sum(m["effective_status"] == "drifted_review" for m in mastery)
         style = self.get_style()
         feedback = self.recent_negative_feedback(repo_id)
+        knowledge = self.list_knowledge(repo_id, needs_review_only=True)[:5]
+        interview = self.active_interview(repo_id)
 
         lines = []
+        if interview:
+            lines.append(f"有一场面试没结束（{interview['label']}，已聊 {len(interview['topics_started'])}/"
+                         f"{interview['topic_count']} 个话题，interview_id：{interview['interview_id']}）。")
         if route:
             nxt = route["next_step"]
             lines.append(f"当前路线（{route['goal']}{'：' + route['focus'] if route['focus'] else ''}）"
                          f"已完成 {route['completed']}/{route['total']} 步。")
-            lines.append(f"下一步：{nxt['title']}（{nxt['concept_key']}）。" if nxt else "路线已全部完成。")
+            lines.append(f"路线下一步：{nxt['title']}（{nxt['concept_key']}）。" if nxt else "路线已全部完成。")
         else:
             lines.append("还没有保存路线。")
         lines.append(f"提问风格：{style['label']}{'' if style['chosen'] else '（默认，学生还没选过）'}。")
         for item in feedback:
             note = f"，原话：{item['note']}" if item["note"] else ""
-            lines.append(f"题后反馈：{item['concept_key']} 第 {item['tier']} 档那题"
+            lines.append(f"题后反馈：{describe_check(item['concept_key'], item['tier'])}那题"
                          f"“{FEEDBACK_LABELS[item['rating']]}”{note}。这次出题要避开。")
         for item in recent:
-            lines.append(f"最近检验：{item['concept_key']} 第 {item['tier']} 档 {item['score']} 分。")
+            lines.append(f"最近检验：{describe_check(item['concept_key'], item['tier'])} {item['score']} 分。")
         for item in needs_review:
             reason = "代码已演进" if item["effective_status"] == "drifted_review" else f"第 {item['tier']} 档待复核"
             confusion = "；".join(str(c.get("pair", "")) for c in item["confusions"] if isinstance(c, dict))
             lines.append(f"待复核：{item['concept_key']}（{reason}{'，混淆：' + confusion if confusion else ''}）。")
+        if knowledge:
+            lines.append(f"待复核的八股：{'、'.join(item['topic'] for item in knowledge)}。")
         if drifted:
             lines.append(f"有 {drifted} 个已掌握的概念，代码在检验之后改过。")
         return {
             "route": route and {k: v for k, v in route.items() if k != "steps"},
+            "active_interview": interview,
             "style": style,
             "recent_negative_feedback": feedback,
             "recent_checks": recent,
             "needs_review": needs_review,
+            "knowledge_review": knowledge,
             "drifted_count": drifted,
             "summary": "\n".join(lines)[:STATUS_SUMMARY_LIMIT],
         }
@@ -751,6 +1009,9 @@ class Ledger:
                 " WHERE status = 'evaluated' AND created_at >= ? ORDER BY rowid",
                 (since or "",),
             ).fetchall()
+            interviews = db.execute(
+                "SELECT COUNT(*) FROM interviews WHERE status = 'finished' AND created_at >= ?", (since or "",)
+            ).fetchone()[0]
         weekly: dict[str, list[int]] = defaultdict(lambda: [0, 0])
         seen: set[tuple[str, str]] = set()
         recheck = [0, 0]  # [通过数, 总数]：同一个概念第二次及以后的检验
@@ -768,6 +1029,7 @@ class Ledger:
         total = len(rows)
         return {
             "checks": total,
+            "interviews": interviews,
             "pass_rate": round(sum(w[1] for w in weekly.values()) / total, 3) if total else None,
             "recheck_pass_rate": round(recheck[0] / recheck[1], 3) if recheck[1] else None,
             "active_days": len({row["created_at"][:10] for row in rows}),

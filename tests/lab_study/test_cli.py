@@ -66,6 +66,13 @@ class HookTest(unittest.TestCase):
         self.assertIn("第 1 档待复核", out)
         self.assertLessEqual(len(out), 1700)
 
+    def test_unfinished_interview_points_to_the_interview_skill(self):
+        svc = StudyService(Ledger(self.home / "ledger.sqlite"))
+        started = svc.start_interview(str(self.root))
+        out = self.hook({"cwd": str(self.root), "source": "compact"})[1]
+        self.assertIn(started["interview_id"], out)  # 上下文压缩后要靠它接着记录
+        self.assertIn("按 interview skill 继续", out)
+
     def test_subdirectory_cwd_finds_the_repo(self):
         self.study_once()
         (self.root / "pkg").mkdir()

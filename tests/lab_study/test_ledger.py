@@ -156,6 +156,14 @@ class RouteTest(LedgerTestCase):
         route = self.ledger.active_route(self.repo_id, self.root)
         self.assertEqual((route["completed"], route["next_step"]), (2, None))
 
+    def test_passing_without_a_step_id_also_completes_the_step(self):
+        self.save_route()
+        self.answer(4, tier=1)  # 直接出的题，没有关联路线步骤
+        route = self.ledger.active_route(self.repo_id, self.root)
+        self.assertEqual([step["status"] for step in route["steps"]], ["pending", "completed"])
+        self.assertEqual(self.ledger.list_routes(self.repo_id, self.root)[0]["completed"], 1)
+        self.assertIn("已完成 1/2 步", self.ledger.study_status(self.repo_id, self.root)["summary"])
+
     def test_failed_check_leaves_step_open(self):
         self.save_route()
         step_id = self.ledger.active_route(self.repo_id, self.root)["steps"][1]["step_id"]
@@ -245,9 +253,9 @@ class FeedbackTest(LedgerTestCase):
 
     def test_style_defaults_to_mentor_and_is_shared_across_repos(self):
         self.assertEqual(self.ledger.get_style(), {"style": "mentor", "label": "带教导师", "chosen": False})
-        self.ledger.set_style("friendly_interviewer")
+        self.ledger.set_style("peer_review")
         reopened = Ledger(self.ledger.path)  # 新会话重新打开账本
-        self.assertEqual(reopened.get_style()["label"], "友善面试官")
+        self.assertEqual(reopened.get_style()["label"], "同事讨论")
         with self.assertRaises(ValueError):
             self.ledger.set_style("strict")
 

@@ -1,4 +1,4 @@
-# DeepSeek Harness 的接入配置：一行注册 study 技能，一行用 DSH 自带的 MCP 客户端启动本地服务。
+# DeepSeek Harness 的接入配置：一行注册 study 和 interview 技能，一行用 DSH 自带的 MCP 客户端启动本地服务。
 - insert:
     - id: lab-study-skill
       name: dsh-lab-study

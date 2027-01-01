@@ -25,6 +25,8 @@ from typing import Any, TextIO
 
 HOOK_HEADER = "【lab-study 学习进度】"
 HOOK_FOOTER = "按 study skill 继续：先用两三句话告诉学生上次学到哪、待复核什么，再问是接着路线走还是先复检。"
+HOOK_INTERVIEW_FOOTER = ("按 interview skill 继续：如果这次会话正在面试，直接接着问；"
+                         "如果是新开的会话，先问学生是继续这场面试，还是结束它看复盘。")
 
 
 def _read_hook_input(stdin: TextIO) -> dict[str, Any]:
@@ -69,9 +71,10 @@ def session_start_text(cwd: str | Path) -> str:
     if not (root / ".git").exists():  # 不在 git 仓库里
         return ""
     status = Ledger(ledger_path).study_status(repo_identity(root), root)
-    if not (status["route"] or status["recent_checks"] or status["needs_review"]):
+    interview = status["active_interview"]
+    if not (interview or status["route"] or status["recent_checks"] or status["needs_review"]):
         return ""
-    return "\n".join([HOOK_HEADER, status["summary"], HOOK_FOOTER])
+    return "\n".join([HOOK_HEADER, status["summary"], HOOK_INTERVIEW_FOOTER if interview else HOOK_FOOTER])
 
 
 def run_session_start_hook(stdin: TextIO, stdout: TextIO, output_format: str = "text") -> int:
